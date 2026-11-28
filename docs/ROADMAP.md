@@ -1,8 +1,9 @@
 # Roadmap
 
 Each item should land with a benchmark delta (see `bench-results/`). Major and minor in `Cargo.toml` name the
-milestone in progress; every green push to main is released as the next patch (`vX.Y.Z`, with binaries;
-`.github/workflows/release.yml`). How things work: [ARCHITECTURE.md](ARCHITECTURE.md). Numbers:
+milestone in progress. The version in `Cargo.toml` is what's released: raise it with `scripts/bump.sh patch` (or
+`minor`, `major`, or an exact version) and push, and once CI passes that commit is tagged `vX.Y.Z` and released with
+binaries and to crates.io (`.github/workflows/release.yml`). How things work: [ARCHITECTURE.md](ARCHITECTURE.md). Numbers:
 [BENCHMARKS.md](BENCHMARKS.md). Ideas tried and dropped: [DEADENDS.md](DEADENDS.md).
 
 ## Next up

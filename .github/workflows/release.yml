@@ -1,12 +1,11 @@
 name: Release
 
-# After CI passes on a push to main, tag vX.Y.Z and publish a release with binaries. X.Y come from
-# Cargo.toml (edit it to change major/minor); Z is the next patch after the highest vX.Y.* tag, or
-# the Cargo.toml patch if that is higher. The build stamps that version into Cargo.toml (not
-# committed) so `mipple --version` matches the tag. crates.io gets the latest release once a night
-# (crates.yml). A commit that already has a tag is skipped, and
-# so is one that is no longer the tip of main: the workflow token may not tag an older commit (HTTP
-# 403), and the newer commit's own release includes it.
+# After CI passes on a push to main, Cargo.toml's version decides: if no vX.Y.Z tag has it yet, that commit is tagged
+# with it, gets a GitHub release with binaries, and is published to crates.io (crates.yml); otherwise nothing
+# happens. So the version in Cargo.toml is the one source of truth, and raising it (scripts/bump.sh
+# patch|minor|major|X.Y.Z) and pushing is what releases; commits in between go out with the next one. A commit that's
+# no longer the tip of main is skipped: the workflow token may not tag an older commit (HTTP 403), and the newer
+# commit's run releases the version instead.
 on:
   workflow_run:
     workflows: [CI]
@@ -32,24 +31,35 @@ jobs:
       - uses: actions/checkout@v7
         with:
           ref: ${{ github.event.workflow_run.head_sha }}
+          fetch-depth: 0
       - id: v
         env:
           SHA: ${{ github.event.workflow_run.head_sha }}
         run: |
-          base=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n1)
-          IFS=. read -r major minor patch <<< "${base%%-*}"
-          tags=$(git ls-remote --tags --refs origin 'refs/tags/v*')
-          # A re-run of an already released commit publishes nothing.
-          skip=false
-          if grep -q "^$SHA[[:space:]]refs/tags/v" <<< "$tags"; then skip=true; fi
-          tip=$(git ls-remote origin refs/heads/main | cut -f1)
-          if [ "$tip" != "$SHA" ]; then skip=true; echo "main has moved on to $tip"; fi
-          last=$(sed -n "s|.*refs/tags/v$major\.$minor\.\([0-9][0-9]*\)$|\1|p" <<< "$tags" | sort -n | tail -n1)
-          if [ -n "$last" ] && [ $((last + 1)) -gt "$patch" ]; then patch=$((last + 1)); fi
-          echo "version=$major.$minor.$patch" >> "$GITHUB_OUTPUT"
           echo "sha=$SHA" >> "$GITHUB_OUTPUT"
-          echo "skip=$skip" >> "$GITHUB_OUTPUT"
-          echo "version $major.$minor.$patch (Cargo.toml $base, last tag v$major.$minor.${last:-none}), skip=$skip"
+          skip() { echo "$1"; echo "skip=true" >> "$GITHUB_OUTPUT"; exit 0; }
+          tip=$(git ls-remote origin refs/heads/main | cut -f1)
+          [ "$tip" = "$SHA" ] || skip "main has moved on to $tip"
+          version="$(sed -n '/^\[package\]/,/^\[/ s/^version = "\([^"]*\)".*/\1/p' Cargo.toml | head -1)"
+          if ! [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::Cargo.toml's version, '$version', isn't X.Y.Z"; exit 1
+          fi
+          # A version behind the newest release is a mistake (pre-releases of the newest X.Y.Z are fine).
+          newest="$(git tag --list 'v[0-9]*' --sort=-v:refname | head -1)"
+          newest="${newest#v}"; newest="${newest%%-*}"
+          if [ -n "$newest" ] && [ "$newest" != "${version%%-*}" ] &&
+             [ "$(printf '%s\n%s\n' "$newest" "${version%%-*}" | sort -V | tail -1)" = "$newest" ]; then
+            echo "::error::Cargo.toml says $version, behind the newest release, v$newest. Raise it with scripts/bump.sh."
+            exit 1
+          fi
+          if [[ "$version" == *-* ]] && git rev-parse -q --verify "refs/tags/v${version%%-*}" >/dev/null; then
+            echo "::error::Cargo.toml says $version, a pre-release of v${version%%-*}, which is already out."
+            exit 1
+          fi
+          git rev-parse -q --verify "refs/tags/v$version" >/dev/null && skip "v$version is already released"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "skip=false" >> "$GITHUB_OUTPUT"
+          echo "Releasing v$version"
 
   build:
     needs: meta
@@ -74,15 +84,6 @@ jobs:
         with:
           key: ${{ matrix.target }}
           cache-on-failure: true
-      - name: Stamp version
-        shell: bash
-        env:
-          VERSION: ${{ needs.meta.outputs.version }}
-        run: |
-          perl -0pi -e 's/^version = "[^"]*"/version = "$ENV{VERSION}"/m' Cargo.toml
-          perl -0pi -e 's/(name = "mipple"\r?\nversion = )"[^"]*"/$1"$ENV{VERSION}"/' Cargo.lock
-          grep -m1 '^version' Cargo.toml
-          grep -A1 '^name = "mipple"' Cargo.lock
       - run: cargo build --release --locked --bin mipple --target ${{ matrix.target }}
       - name: Package
         shell: bash
@@ -99,6 +100,8 @@ jobs:
   publish:
     needs: [meta, build]
     runs-on: ubuntu-26.04
+    outputs:
+      released: ${{ steps.tip.outputs.go }}
     env:
       GH_TOKEN: ${{ github.token }}
       GH_REPO: ${{ github.repository }}
@@ -120,3 +123,12 @@ jobs:
       - name: Release
         if: steps.tip.outputs.go == 'true'
         run: gh release create "v$VERSION" dist/* --target "$SHA" --title "mipple $VERSION" --generate-notes
+
+  crates:
+    needs: [meta, publish]
+    if: needs.publish.outputs.released == 'true'
+    uses: ./.github/workflows/crates.yml
+    permissions: { contents: read }
+    with:
+      tag: v${{ needs.meta.outputs.version }}
+    secrets: inherit
