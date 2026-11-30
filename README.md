@@ -1,7 +1,17 @@
-# <img src="docs/img/mipple-icon.svg" alt="" width="48" height="48" align="middle"> mipple
+<div align="center">
 
+# <img src="docs/img/mipple-icon.svg" alt="" height="32" align="absmiddle"> mipple
+
+[![CI](https://github.com/Azazel-Labs/mipple/actions/workflows/ci.yml/badge.svg)](https://github.com/Azazel-Labs/mipple/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/Azazel-Labs/mipple)](https://github.com/Azazel-Labs/mipple/releases/latest)
+[![crates.io](https://img.shields.io/crates/v/mipple.svg)](https://crates.io/crates/mipple)
+[![docs.rs](https://img.shields.io/docsrs/mipple)](https://docs.rs/mipple)
 [![Rust 1.90+](https://img.shields.io/badge/rust-1.90%2B-orange?logo=rust)](https://www.rust-lang.org)
 [![License: MIT-0](https://img.shields.io/badge/license-MIT--0-blue)](LICENSE)
+[![Discord](https://img.shields.io/badge/discord-join-5865F2?logo=discord&logoColor=white)](https://discord.gg/zf9ncS4EW)
+[![Demo](https://img.shields.io/badge/demo-try_it_in_your_browser-8a2be2)](https://azazel-labs.github.io/mipple/)
+
+</div>
 
 A rate-distortion optimized GPU texture encoder in Rust. It writes standard **BC1 / BC3 / BC4 / BC5 / BC7**
 blocks, tuned so Zstd or Deflate shrink them further, plus **BC6H** for HDR and **ETC2 / EAC** and **ASTC**
