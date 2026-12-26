@@ -272,7 +272,7 @@ fn pool(entries: &[&Entry]) -> Pooled {
         }
     }
     p.psnr = psnr_of(sse / texels.max(1.0));
-    p.normal_deg = (nn > 0).then(|| nsum / nn as f64);
+    p.normal_deg = (nn > 0).then_some(nsum / nn as f64);
     p
 }
 
