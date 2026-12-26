@@ -1,15 +1,15 @@
 //! HDR images for BC6H: a linear float RGB surface ([`HdrSurface`]), loading (Radiance `.hdr`,
-//! Portable Float Map `.pfm` (which holds negative values, for BC6H_SF16), or 8/16-bit images
-//! decoded from sRGB), box-filtered mips, and the quality metrics HDR codecs are compared with:
-//! multi-exposure PSNR ([`mpsnr`]) and log-space RMSE ([`log_rmse`]). OpenEXR is not read: the
-//! `image` crate's EXR codec instantiates in every crate that saves an image and slows builds by
-//! tens of minutes.
+//! Portable Float Map `.pfm` (which holds negative values, for BC6H_SF16), any other float image
+//! pixelsmelt reads, or 8/16-bit images decoded from sRGB), box-filtered mips, and the quality
+//! metrics HDR codecs are compared with: multi-exposure PSNR ([`mpsnr`]) and log-space RMSE
+//! ([`log_rmse`]). OpenEXR is not read: pixelsmelt has no reader for it.
 
 use std::path::Path;
 
 use anyhow::{Context, Result};
 
 use crate::bc6h::{HdrBlock, f32_to_bc6h, f32_to_uf16, half_to_f32};
+use crate::source::{self, Values};
 
 /// A linear RGB float image, row-major. Negative and NaN values are stored as given; unsigned
 /// BC6H encodes them as 0, signed BC6H keeps negative values (NaN as 0).
@@ -29,7 +29,7 @@ impl HdrSurface {
         }
     }
 
-    /// Loads an image as linear light: float formats (Radiance `.hdr`, `.pfm`) as stored, 8- and
+    /// Loads an image as linear light: float formats (such as `.hdr` and `.pfm`) as stored, 8- and
     /// 16-bit images decoded from sRGB unless `linear` (values then read as 0-1 fractions).
     pub fn load(path: &Path, linear: bool) -> Result<Self> {
         Self::load_as(path, linear, false)
@@ -39,35 +39,20 @@ impl HdrSurface {
     /// normalized values (`v` in 0-1 as `2v - 1`, so 8-bit `u` is `(2u - 255) / 255`, the crate's
     /// convention for signed formats) rather than decoded from sRGB.
     pub fn load_as(path: &Path, linear: bool, signed: bool) -> Result<Self> {
-        let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
-        if ext.eq_ignore_ascii_case("pfm") {
-            let bytes = std::fs::read(path).with_context(|| format!("loading {}", path.display()))?;
-            return read_pfm(&bytes).with_context(|| format!("loading {}", path.display()));
+        source::open(path)
+            .and_then(|img| Self::from_source(img, linear, signed))
+            .with_context(|| format!("loading {}", path.display()))
+    }
+
+    fn from_source(img: pixelsmelt::Image, linear: bool, signed: bool) -> Result<Self> {
+        let (width, height) = (img.width(), img.height());
+        let (mut pixels, values) = source::rgb32f(img)?;
+        if values == Values::Unorm && (signed || !linear) {
+            for v in pixels.as_flattened_mut() {
+                *v = if signed { 2.0 * *v - 1.0 } else { srgb_to_linear_f(*v) };
+            }
         }
-        let img = image::open(path).with_context(|| format!("loading {}", path.display()))?;
-        let float = matches!(img.color(), image::ColorType::Rgb32F | image::ColorType::Rgba32F);
-        let rgb = img.to_rgb32f();
-        let decode = !float && !linear && !signed;
-        let snorm = !float && signed;
-        let pixels = rgb
-            .pixels()
-            .map(|p| {
-                p.0.map(|v| {
-                    if snorm {
-                        2.0 * v - 1.0
-                    } else if decode {
-                        srgb_to_linear_f(v)
-                    } else {
-                        v
-                    }
-                })
-            })
-            .collect();
-        Ok(Self {
-            width: rgb.width(),
-            height: rgb.height(),
-            pixels,
-        })
+        Ok(Self { width, height, pixels })
     }
 
     /// An 8-bit surface's RGB as linear light, decoded from sRGB when `srgb`.
@@ -245,55 +230,8 @@ impl HdrSurface {
 /// and height, then a scale whose sign gives the byte order (negative: little-endian), then rows
 /// of 32-bit floats from the bottom up.
 pub fn read_pfm(bytes: &[u8]) -> Result<HdrSurface> {
-    // Three whitespace-separated header tokens after the magic, then exactly one whitespace byte.
-    let mut pos = 0;
-    let mut token = || -> Result<&str> {
-        while bytes.get(pos).is_some_and(u8::is_ascii_whitespace) {
-            pos += 1;
-        }
-        let start = pos;
-        while bytes.get(pos).is_some_and(|b| !b.is_ascii_whitespace()) {
-            pos += 1;
-        }
-        anyhow::ensure!(pos > start && pos < bytes.len(), "truncated PFM header");
-        Ok(std::str::from_utf8(&bytes[start..pos])?)
-    };
-    let chans = match token()? {
-        "PF" => 3,
-        "Pf" => 1,
-        m => anyhow::bail!("not a PFM file (magic {m:?})"),
-    };
-    let width: u32 = token()?.parse().context("PFM width")?;
-    let height: u32 = token()?.parse().context("PFM height")?;
-    let scale: f32 = token()?.parse().context("PFM scale")?;
-    anyhow::ensure!(width > 0 && height > 0, "empty PFM image");
-    let data = &bytes[pos + 1..];
-    let n = (width as usize)
-        .checked_mul(height as usize)
-        .and_then(|t| t.checked_mul(chans * 4))
-        .context("PFM size")?;
-    anyhow::ensure!(data.len() >= n, "truncated PFM data ({} of {n} bytes)", data.len());
-    let read = |i: usize| {
-        let b = [data[i * 4], data[i * 4 + 1], data[i * 4 + 2], data[i * 4 + 3]];
-        if scale < 0.0 {
-            f32::from_le_bytes(b)
-        } else {
-            f32::from_be_bytes(b)
-        }
-    };
-    let mut s = HdrSurface::new(width, height);
-    for y in 0..height as usize {
-        let src_row = height as usize - 1 - y;
-        for x in 0..width as usize {
-            let t = (src_row * width as usize + x) * chans;
-            s.pixels[y * width as usize + x] = if chans == 3 {
-                [read(t), read(t + 1), read(t + 2)]
-            } else {
-                [read(t); 3]
-            };
-        }
-    }
-    Ok(s)
+    anyhow::ensure!(bytes.starts_with(b"PF") || bytes.starts_with(b"Pf"), "not a PFM file");
+    HdrSurface::from_source(source::read(bytes, "")?, true, false)
 }
 
 #[cfg(target_arch = "x86_64")]

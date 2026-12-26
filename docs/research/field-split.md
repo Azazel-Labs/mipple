@@ -34,7 +34,8 @@ Sources: [Oodle Texture](https://radgametools.com/oodletexture.htm),
 
 ## What mipple has today
 
-[`src/prep.rs`](../../src/prep.rs) implements forward and inverse transforms for every format:
+[`src/prep.rs`](../../src/prep.rs) has forward and inverse transforms for every format, which
+[pixelsmelt](https://github.com/Azazel-Labs/pixelsmelt) implements so that a game can undo them without mipple:
 
 | Format | Streams |
 | --- | --- |

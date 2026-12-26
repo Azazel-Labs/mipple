@@ -30,7 +30,7 @@ The page must be served over HTTP. Module workers do not load from `file://`.
 
 ## Layout
 
-- `src/lib.rs`: the wasm-bindgen API. It decodes images with the same `image` crate the CLI
+- `src/lib.rs`: the wasm-bindgen API. It decodes images with the same reader the CLI
   uses, and it encodes with the same options, metrics and KTX2 writer as `mipple encode`.
 - `www/`: the page. Plain HTML, CSS and ES modules, no framework or bundler. `worker.js` runs the
   encoder; the page terminates and respawns the worker to cancel a stale encode.

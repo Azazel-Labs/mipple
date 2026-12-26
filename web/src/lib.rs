@@ -63,15 +63,15 @@ impl Image {
     }
 }
 
-/// Decodes a PNG, JPEG or TGA file with the decoders `mipple encode` uses, then fits it within
-/// `max_size` x `max_size` (Lanczos, aspect kept; 0 keeps the full size).
+/// Decodes an image file as `mipple encode` does, then fits it within `max_size` x `max_size`
+/// (Lanczos, aspect kept; 0 keeps the full size). `name` is the file's: a TGA is only known by it.
 #[wasm_bindgen(js_name = decodeImage)]
-pub fn decode_image(bytes: &[u8], max_size: u32) -> Result<Image, JsError> {
-    decode(bytes, max_size).map_err(|e| js_error(&e))
+pub fn decode_image(bytes: &[u8], name: &str, max_size: u32) -> Result<Image, JsError> {
+    decode(bytes, name, max_size).map_err(|e| js_error(&e))
 }
 
-/// Fits RGBA8 pixels within `max_size` x `max_size`, for images the browser decoded (formats the
-/// `image` crate is not built with here, such as WebP or AVIF).
+/// Fits RGBA8 pixels within `max_size` x `max_size`, for images the browser decoded (formats mipple
+/// does not read, such as AVIF).
 #[wasm_bindgen(js_name = fitImage)]
 pub fn fit_image(rgba: Vec<u8>, width: u32, height: u32, max_size: u32) -> Result<Image, JsError> {
     image::RgbaImage::from_raw(width, height, rgba)
@@ -80,9 +80,12 @@ pub fn fit_image(rgba: Vec<u8>, width: u32, height: u32, max_size: u32) -> Resul
         .map_err(|e| js_error(&e))
 }
 
-fn decode(bytes: &[u8], max_size: u32) -> Result<Image> {
-    let img = image::load_from_memory(bytes).context("not a PNG, JPEG or TGA file")?;
-    Ok(fit(img.to_rgba8(), max_size))
+fn decode(bytes: &[u8], name: &str, max_size: u32) -> Result<Image> {
+    let img = Surface::read(bytes, name)?;
+    let (width, height) = (img.width, img.height);
+    let rgba = img.pixels.into_flattened();
+    let img = image::RgbaImage::from_raw(width, height, rgba).context("pixels do not match the image size")?;
+    Ok(fit(img, max_size))
 }
 
 fn fit(img: image::RgbaImage, max_size: u32) -> Image {

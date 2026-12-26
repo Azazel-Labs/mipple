@@ -38,6 +38,7 @@ pub mod ranker;
 pub mod rdo;
 mod sched;
 pub mod simd;
+mod source;
 pub mod surface;
 pub mod synth;
 

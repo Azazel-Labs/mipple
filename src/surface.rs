@@ -27,14 +27,25 @@ impl Surface {
         }
     }
 
-    /// Loads PNG, JPEG or TGA into RGBA8.
+    /// Loads an image of any kind pixelsmelt reads (PNG, JPEG, TGA, WebP, TIFF, PSD and more) into RGBA8. Photos
+    /// are turned upright, as their EXIF data says.
     pub fn load(path: &Path) -> Result<Self> {
-        let img = image::open(path)
-            .with_context(|| format!("failed to open image {}", path.display()))?
-            .to_rgba8();
-        let (width, height) = img.dimensions();
-        let pixels = img.pixels().map(|p| p.0).collect();
-        Ok(Self { width, height, pixels })
+        crate::source::open(path)
+            .and_then(Self::from_source)
+            .with_context(|| format!("failed to open image {}", path.display()))
+    }
+
+    /// [`Surface::load`] for a file in memory. `name` is the file's: a TGA is only known by its extension.
+    pub fn read(bytes: &[u8], name: &str) -> Result<Self> {
+        crate::source::read(bytes, name).and_then(Self::from_source)
+    }
+
+    fn from_source(img: pixelsmelt::Image) -> Result<Self> {
+        Ok(Self {
+            width: img.width(),
+            height: img.height(),
+            pixels: crate::source::rgba8(img)?,
+        })
     }
 
     /// Saves as a PNG.

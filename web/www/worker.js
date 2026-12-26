@@ -76,7 +76,7 @@ self.onmessage = async ({ data }) => {
     await ready;
     let out;
     if (type === "decode") {
-      out = imageMessage(decodeImage(new Uint8Array(data.bytes), data.maxSize));
+      out = imageMessage(decodeImage(new Uint8Array(data.bytes), data.name, data.maxSize));
     } else if (type === "fit") {
       out = imageMessage(fitImage(data.rgba, data.width, data.height, data.maxSize));
     } else if (type === "encode") {

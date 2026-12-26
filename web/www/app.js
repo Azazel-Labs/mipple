@@ -215,10 +215,10 @@ async function decodeSource() {
     let img;
     try {
       const bytes = src.bytes.slice(0);
-      img = await engine.call({ type: "decode", bytes, maxSize }, [bytes]);
+      img = await engine.call({ type: "decode", bytes, name: src.fileName, maxSize }, [bytes]);
     } catch (err) {
       if (err instanceof Cancelled || !src.blob) throw err;
-      img = await browserDecode(src.blob, maxSize); // WebP, AVIF, GIF, BMP...
+      img = await browserDecode(src.blob, maxSize); // AVIF...
     }
     if (job !== token) return;
     job = null;

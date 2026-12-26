@@ -16,6 +16,7 @@ image ─► mips ─► base encode (parallel) ─► RDO (per 16/64 KiB chunk,
 
 | File | Role |
 | --- | --- |
+| `src/source.rs` | Reading source images of any kind, through [pixelsmelt](https://github.com/Azazel-Labs/pixelsmelt) |
 | `src/surface.rs` | RGBA8 image, 4x4 block read/write with edge replication, weighted SSE |
 | `src/color.rs` | sRGB ⇄ linear, luma |
 | `src/mips.rs` | 2x2 box mip chain: linear, sRGB-correct (filter in linear light), or normal (renormalized); RGB weighted by alpha for transparency, alpha scaled to keep alpha-test coverage |
@@ -40,7 +41,7 @@ image ─► mips ─► base encode (parallel) ─► RDO (per 16/64 KiB chunk,
 | `src/rdo.rs` | The RDO pass and `LzModel` rate estimator |
 | `src/sched.rs` | One longest-first pool for every level's (and every input's) RDO chunks |
 | `src/ranker/` | Learned rankers (small MLPs, CC0 Poly Haven training only) for the localized RD search: `bc4.rs`, `bc5.rs`, `bc7.rs` |
-| `src/prep.rs` | Lossless field-split transform of BC blocks into per-field streams for the downstream LZ, with its inverse |
+| `src/prep.rs` | Lossless field-split transform of BC blocks into per-field streams for the downstream LZ, with its inverse; pixelsmelt does the work, so loaders can undo it without mipple |
 | `src/pipeline.rs` | Encode/decode a whole texture (mips → blocks → RDO → `EncodedTexture`) |
 | `src/gpu/` | Optional wgpu backend (native, and WebGPU on wasm32): adapter probe, kernel dispatch and readback, one submission and one readback per batch of surfaces, async underneath for the browser (`mod.rs`); WGSL ports of the CPU encoders that write the same blocks (`bc1.wgsl`: BC1 efforts 0-1; `bc4.wgsl`: BC4/BC5; `bc7.wgsl`: BC7 efforts 0-5, mode 6 with refits and mode 1 on estimated or ranked partitions, ±1 endpoint refinement) |
 | `src/ktx2.rs` | KTX2 writer/reader (DFD, key/value data, smallest-mip-first layout, Zstd scheme 2) |
