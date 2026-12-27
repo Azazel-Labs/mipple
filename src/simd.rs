@@ -103,6 +103,12 @@ pub trait SimdF32:
     /// 2^-floor(log2 x) for normal positive lanes, from the exponent bits (exact).
     fn pow2_recip(self) -> Self;
 
+    /// Calls `f` as a function of its own, compiled for this backend's instructions, where everything else in a
+    /// kernel is inlined into one. For the big steps of a big kernel: LLVM's time grows much faster than the size
+    /// of a function. `f` must be written `#[inline(always)] || step(...)`, or it's compiled without AVX2. Each
+    /// call site gets its own copy, so one used in several places belongs in a function that they share.
+    fn outline<R>(f: impl FnOnce() -> R) -> R;
+
     #[inline(always)]
     fn simd_gt(self, o: Self) -> Self::Mask {
         o.simd_lt(self)
@@ -173,13 +179,28 @@ pub struct i32x8(pub [i32; LANES]);
 #[repr(C, align(32))]
 pub struct mask32x8(pub [bool; LANES]);
 
+/// An array of `$e` for each lane `$i`, written out rather than looped over (as `array::from_fn` and `map` do). The
+/// kernels inline thousands of these into one function, and LLVM spent half an hour on the loops before unrolling
+/// them to this.
+macro_rules! lanes {
+    ($i:ident => $e:expr) => {
+        lanes!(@ $i $e; 0 1 2 3 4 5 6 7)
+    };
+    (@ $i:ident $e:expr; $($n:literal)*) => {
+        [$({
+            const $i: usize = $n;
+            $e
+        }),*]
+    };
+}
+
 macro_rules! array_binop {
     ($ty:ident, $trait:ident, $method:ident, $op:tt) => {
         impl $trait for $ty {
             type Output = $ty;
             #[inline(always)]
             fn $method(self, rhs: $ty) -> $ty {
-                $ty(std::array::from_fn(|i| self.0[i] $op rhs.0[i]))
+                $ty(lanes!(I => self.0[I] $op rhs.0[I]))
             }
         }
     };
@@ -207,7 +228,7 @@ impl Shl<i32> for i32x8 {
     type Output = i32x8;
     #[inline(always)]
     fn shl(self, n: i32) -> i32x8 {
-        i32x8(self.0.map(|v| v << n))
+        i32x8(lanes!(I => self.0[I] << n))
     }
 }
 
@@ -215,7 +236,7 @@ impl Shr<i32> for i32x8 {
     type Output = i32x8;
     #[inline(always)]
     fn shr(self, n: i32) -> i32x8 {
-        i32x8(self.0.map(|v| v >> n))
+        i32x8(lanes!(I => self.0[I] >> n))
     }
 }
 
@@ -237,40 +258,32 @@ impl SimdF32 for f32x8 {
     }
     #[inline(always)]
     fn simd_min(self, o: Self) -> Self {
-        Self(std::array::from_fn(
-            |i| {
-                if o.0[i] < self.0[i] { o.0[i] } else { self.0[i] }
-            },
-        ))
+        Self(lanes!(I => if o.0[I] < self.0[I] { o.0[I] } else { self.0[I] }))
     }
     #[inline(always)]
     fn simd_max(self, o: Self) -> Self {
-        Self(std::array::from_fn(
-            |i| {
-                if o.0[i] > self.0[i] { o.0[i] } else { self.0[i] }
-            },
-        ))
+        Self(lanes!(I => if o.0[I] > self.0[I] { o.0[I] } else { self.0[I] }))
     }
     #[inline(always)]
     fn simd_lt(self, o: Self) -> mask32x8 {
-        mask32x8(std::array::from_fn(|i| self.0[i] < o.0[i]))
+        mask32x8(lanes!(I => self.0[I] < o.0[I]))
     }
     #[inline(always)]
     fn select(m: mask32x8, t: Self, f: Self) -> Self {
-        Self(std::array::from_fn(|i| if m.0[i] { t.0[i] } else { f.0[i] }))
+        Self(lanes!(I => if m.0[I] { t.0[I] } else { f.0[I] }))
     }
     #[inline(always)]
     fn to_int_trunc(self) -> i32x8 {
         // SAFETY: the trait contract requires lanes in i32 range (and not NaN).
-        i32x8(self.0.map(|v| unsafe { v.to_int_unchecked::<i32>() }))
+        i32x8(lanes!(I => unsafe { self.0[I].to_int_unchecked::<i32>() }))
     }
     #[inline(always)]
     fn lookup17(row: &[f32; 32], idx: i32x8) -> Self {
-        Self(std::array::from_fn(|l| row[(idx.0[l] & 31) as usize]))
+        Self(lanes!(L => row[(idx.0[L] & 31) as usize]))
     }
     #[inline(always)]
     fn simd_sqrt(self) -> Self {
-        Self(self.0.map(f32::sqrt))
+        Self(lanes!(I => self.0[I].sqrt()))
     }
     #[inline(always)]
     fn mul_add(self, a: Self, b: Self) -> Self {
@@ -278,14 +291,15 @@ impl SimdF32 for f32x8 {
     }
     #[inline(always)]
     fn floor(self) -> Self {
-        Self(self.0.map(f32::floor))
+        Self(lanes!(I => self.0[I].floor()))
     }
     #[inline(always)]
     fn pow2_recip(self) -> Self {
-        Self(
-            self.0
-                .map(|x| f32::from_bits(0x7f00_0000 - (x.to_bits() & 0x7f80_0000))),
-        )
+        Self(lanes!(I => f32::from_bits(0x7f00_0000 - (self.0[I].to_bits() & 0x7f80_0000))))
+    }
+    #[inline(never)]
+    fn outline<R>(f: impl FnOnce() -> R) -> R {
+        f()
     }
     #[inline(always)]
     fn from_array(a: [f32; LANES]) -> Self {
@@ -298,6 +312,11 @@ impl SimdF32 for f32x8 {
     #[inline(always)]
     fn mask_to_bools(m: mask32x8) -> [bool; LANES] {
         m.0
+    }
+    #[inline(always)]
+    fn mask_any(m: mask32x8) -> bool {
+        let m = m.0;
+        m[0] | m[1] | m[2] | m[3] | m[4] | m[5] | m[6] | m[7]
     }
 }
 
@@ -323,20 +342,20 @@ impl SimdI32 for i32x8 {
     }
     #[inline(always)]
     fn simd_lt(self, o: Self) -> mask32x8 {
-        mask32x8(std::array::from_fn(|i| self.0[i] < o.0[i]))
+        mask32x8(lanes!(I => self.0[I] < o.0[I]))
     }
     #[inline(always)]
     fn select(m: mask32x8, t: Self, f: Self) -> Self {
-        Self(std::array::from_fn(|i| if m.0[i] { t.0[i] } else { f.0[i] }))
+        Self(lanes!(I => if m.0[I] { t.0[I] } else { f.0[I] }))
     }
     #[inline(always)]
     fn lookup16(table: &[u8; 16], idx: Self) -> Self {
         debug_assert_eq!(table[0], 0);
-        i32x8(idx.0.map(|i| table[i as usize & 15] as i32))
+        i32x8(lanes!(L => table[idx.0[L] as usize & 15] as i32))
     }
     #[inline(always)]
     fn permute(self, idx: [i32; LANES]) -> Self {
-        i32x8(idx.map(|i| self.0[i as usize & 7]))
+        i32x8(lanes!(L => self.0[idx[L] as usize & 7]))
     }
     #[inline(always)]
     fn interleave(self, o: Self) -> (Self, Self) {
@@ -366,15 +385,15 @@ impl SimdI32 for i32x8 {
     }
     #[inline(always)]
     fn to_float(self) -> f32x8 {
-        f32x8(self.0.map(|v| v as f32))
+        f32x8(lanes!(I => self.0[I] as f32))
     }
     #[inline(always)]
     fn simd_min(self, o: Self) -> Self {
-        Self(std::array::from_fn(|i| self.0[i].min(o.0[i])))
+        Self(lanes!(I => self.0[I].min(o.0[I])))
     }
     #[inline(always)]
     fn simd_max(self, o: Self) -> Self {
-        Self(std::array::from_fn(|i| self.0[i].max(o.0[i])))
+        Self(lanes!(I => self.0[I].max(o.0[I])))
     }
 }
 
@@ -382,7 +401,7 @@ impl SimdI32 for i32x8 {
 #[cfg(not(target_arch = "wasm32"))]
 #[inline(always)]
 fn fma(a: [f32; LANES], b: [f32; LANES], c: [f32; LANES]) -> [f32; LANES] {
-    std::array::from_fn(|i| a[i].mul_add(b[i], c[i]))
+    lanes!(I => a[I].mul_add(b[I], c[I]))
 }
 
 /// Lane-wise `a * b + c` with a single rounding. WebAssembly has no FMA instruction, so
@@ -564,6 +583,15 @@ pub mod avx2 {
                 let e = _mm256_and_si256(_mm256_castps_si256(self.0), _mm256_set1_epi32(0x7f80_0000));
                 _mm256_castsi256_ps(_mm256_sub_epi32(_mm256_set1_epi32(0x7f00_0000), e))
             })
+        }
+        #[inline(always)]
+        fn outline<R>(f: impl FnOnce() -> R) -> R {
+            #[target_feature(enable = "avx2,fma")]
+            #[inline(never)]
+            fn call<R>(f: impl FnOnce() -> R) -> R {
+                f()
+            }
+            unsafe { call(f) }
         }
         #[inline(always)]
         fn from_array(a: [f32; LANES]) -> Self {

@@ -845,9 +845,15 @@ fn polish<V: SimdF32>(
     pbs: bool,
 ) {
     if mode.subsets() == 3 {
-        polish_multi::<V, 3>(t, m, subs, mode, level, passes, pbs);
+        V::outline(
+            #[inline(always)]
+            || polish_multi::<V, 3>(t, m, subs, mode, level, passes, pbs),
+        );
     } else {
-        polish_multi::<V, 2>(t, m, subs, mode, level, passes, pbs);
+        V::outline(
+            #[inline(always)]
+            || polish_multi::<V, 2>(t, m, subs, mode, level, passes, pbs),
+        );
     }
 }
 
@@ -2561,6 +2567,15 @@ type Encoded8<V> = ([<V as SimdF32>::Int; 4], [Option<[u8; 16]>; LANES], [bool; 
 /// the caller can batch those lanes together.
 #[inline(always)]
 fn encode8<V: SimdF32>(t: &Texels<V>, cfg: Cfg, gate: bool) -> Encoded8<V> {
+    V::outline(
+        #[inline(always)]
+        || encode8_kernel(t, cfg, gate),
+    )
+}
+
+/// [`encode8`], inlined.
+#[inline(always)]
+fn encode8_kernel<V: SimdF32>(t: &Texels<V>, cfg: Cfg, gate: bool) -> Encoded8<V> {
     // The line fit is exact integer arithmetic (every value an integer below 2^24 in f32, see
     // `crate::exact`), so it does not depend on rounding, summation order or fused
     // multiply-adds: the GPU kernel (`src/gpu/bc7.wgsl`) computes the same endpoints.
@@ -2644,7 +2659,10 @@ fn encode8<V: SimdF32>(t: &Texels<V>, cfg: Cfg, gate: bool) -> Encoded8<V> {
         }
         if V::mask_any(busy) && cfg.polish_modes {
             if cfg.uber > 0 {
-                uber6(t, &mut ends, &mut idx, &mut err, busy, cfg.uber);
+                V::outline(
+                    #[inline(always)]
+                    || uber6(t, &mut ends, &mut idx, &mut err, busy, cfg.uber),
+                );
             }
             if cfg.refine > 0 {
                 refine6(t, &mut ends, &mut idx, &mut err, busy, cfg.refine);
@@ -2657,12 +2675,21 @@ fn encode8<V: SimdF32>(t: &Texels<V>, cfg: Cfg, gate: bool) -> Encoded8<V> {
                 let g = guess_partitions::<V, 4>(t, &mean, &v);
                 [g, g]
             } else if cfg.two & 2 != 0 {
-                rank_fits::<V, 4, 2>(t, &v)
+                V::outline(
+                    #[inline(always)]
+                    || rank_fits::<V, 4, 2>(t, &v),
+                )
             } else {
-                rank_fits::<V, 4, 1>(t, &v)
+                V::outline(
+                    #[inline(always)]
+                    || rank_fits::<V, 4, 1>(t, &v),
+                )
             };
             let cands3: [[V::Int; 4]; 2] = if cfg.three != 0 {
-                rank_fits3::<V, 4>(t, &v)
+                V::outline(
+                    #[inline(always)]
+                    || rank_fits3::<V, 4>(t, &v),
+                )
             } else {
                 [[V::Int::splat(0); 4]; 2]
             };
@@ -2698,7 +2725,10 @@ fn encode8<V: SimdF32>(t: &Texels<V>, cfg: Cfg, gate: bool) -> Encoded8<V> {
                 for (ci, part) in list.iter().take(kk).enumerate() {
                     let m = part_masks::<V>(*part, mode);
                     let subs = if ns == 3 {
-                        encode_multi::<V, 3>(t, &m, mode, cfg.two_refits, cfg.pbits & 1 != 0)
+                        V::outline(
+                            #[inline(always)]
+                            || encode_multi::<V, 3>(t, &m, mode, cfg.two_refits, cfg.pbits & 1 != 0),
+                        )
                     } else {
                         encode_multi::<V, 2>(t, &m, mode, cfg.two_refits, cfg.pbits & 1 != 0)
                     };
@@ -2787,12 +2817,22 @@ fn encode8<V: SimdF32>(t: &Texels<V>, cfg: Cfg, gate: bool) -> Encoded8<V> {
                 let mut bm: Option<(M5<V>, V)> = None;
                 if cfg.mode5 {
                     for r in 0..3 {
-                        offer_m5(&mut bm, &encode_m5(t, r), r + 1);
+                        offer_m5(
+                            &mut bm,
+                            &V::outline(
+                                #[inline(always)]
+                                || encode_m5(t, r),
+                            ),
+                            r + 1,
+                        );
                     }
                 }
                 if cfg.mode4 {
                     for r in 0..3 {
-                        let [e0, e1] = encode_m4(t, r);
+                        let [e0, e1] = V::outline(
+                            #[inline(always)]
+                            || encode_m4(t, r),
+                        );
                         offer_m5(&mut bm, &e0, 4 + 2 * r);
                         offer_m5(&mut bm, &e1, 5 + 2 * r);
                     }
@@ -2936,7 +2976,8 @@ fn encode_span<V: SimdF32>(s: &Surface, first: usize, out: &mut [u8], cfg: Cfg, 
             }
             (IDENTITY, op)
         };
-        let (words, over, busy) = encode8(&t, cfg, compact);
+        // Inline: a call for each batch cost the quickest searches up to 7%.
+        let (words, over, busy) = encode8_kernel(&t, cfg, compact);
         store::<V>(&words, &order, o);
         if busy.iter().any(|&b| b) {
             let ta = t.map(|c| c.map(V::to_array));

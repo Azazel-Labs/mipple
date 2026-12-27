@@ -63,10 +63,13 @@ at runtime (`MIPPLE_SIMD=generic` forces the baseline). Method names follow `std
 `portable_simd` is stable is mostly a rename. Both backends do the same IEEE operations in the same order, so
 results are bit-identical (tested), and there is no `mul_add` (a libm call without FMA hardware).
 
-Two rules learned the hard way:
+Three rules learned the hard way:
 
 - **No closures or `array::from_fn` inside kernels.** A closure does not inherit `#[target_feature]`, so AVX2
   intrinsics inside one compile to real function calls. This made the first batch encoder 3× slower than scalar.
+- **No gigantic functions.** Everything in a kernel is inlined into one function, and LLVM's time grows much faster
+  than a function's size: the fast BC7 encoder alone took half an hour in crates that depend on mipple. Its big
+  steps are functions of their own, through `SimdF32::outline`, which compiles them for the backend's instructions.
 - **No hardware gathers for table lookups.** `lookup17` does 17-entry lookups with two `vpermps` and two blends;
   gathers are slow on many CPUs.
 
