@@ -215,7 +215,12 @@ impl Settings {
             format,
             entropy,
             effort: DEFAULT_EFFORT,
-            lambda: 0.0,
+            // ETC1S is not worth using without one.
+            lambda: if format == Format::Etc1s {
+                RdoParams::default_for(format).lambda
+            } else {
+                0.0
+            },
             smooth_scale: d.smooth_scale,
             smooth_std: d.smooth_std,
             max_rms_ratio: d.max_rms_ratio,
@@ -463,7 +468,7 @@ async fn run(surface: &Surface, s: &Settings, gpu: Option<&'static Gpu>) -> Resu
     let zstd = (s.zstd > 0).then_some(s.zstd);
     let ktx2 = ktx2::write(&tex, zstd, Some(&s.sc_params(&opts)), PrepMode::Off)?;
     let header = ktx2::read_header(&ktx2)?;
-    let (_, stored, raw) = header.levels[0];
+    let (_, stored, _) = header.levels[0];
 
     let dec = pipeline::decode_level(&tex, 0, false);
     let (psnr, ssim, normal_deg) = bench::quality(s.format, surface, &dec, s.normal);
@@ -474,7 +479,7 @@ async fn run(surface: &Surface, s: &Settings, gpu: Option<&'static Gpu>) -> Resu
         width: tex.width,
         height: tex.height,
         levels: tex.levels.len(),
-        raw_bytes: raw as usize,
+        raw_bytes: tex.levels[0].data.len(),
         stored_bytes: stored as usize,
         file_bytes: ktx2.len(),
         psnr,
@@ -503,7 +508,9 @@ fn view(format: Format, s: &Surface, normal: bool) -> Vec<u8> {
                 [r, g, ((normal_from_rg(r, g)[2] + 1.0) * 127.5 + 0.5) as u8, 255]
             }
             Format::Bc5 | Format::EacRg11 | Format::EacRg11Snorm => [r, g, 0, 255],
-            Format::Bc3 | Format::Bc7 | Format::Etc2Rgba | Format::Etc2RgbA1 => [r, g, b, a],
+            Format::Bc3 | Format::Bc7 | Format::Etc2Rgba | Format::Etc2RgbA1 | Format::Uastc | Format::Etc1s => {
+                [r, g, b, a]
+            },
             Format::Astc4x4
             | Format::Astc5x4
             | Format::Astc5x5

@@ -223,6 +223,10 @@ impl Default for RdoParams {
     }
 }
 
+/// ETC1S's default λ: its codebooks are what makes it small, and at λ 0 they hold as many codes
+/// as fit.
+pub const ETC1S_DEFAULT_LAMBDA: f32 = 3.0;
+
 impl RdoParams {
     pub fn with_lambda(lambda: f32) -> Self {
         Self {
@@ -252,14 +256,21 @@ impl RdoParams {
 
     /// Default settings for `format` at the default effort: RDO off, except for ASTC, which gets
     /// a light pass that looks one block back (`max_back` and `refine_back` 1) at
-    /// [`RdoParams::astc_default_lambda`].
+    /// [`RdoParams::astc_default_lambda`], and ETC1S, whose size λ sets
+    /// ([`ETC1S_DEFAULT_LAMBDA`]).
     pub fn default_for(format: Format) -> Self {
         Self::default().light_astc(format, crate::format::DEFAULT_EFFORT)
     }
 
     /// For ASTC formats, the default λ at `effort`, and `max_back` and `refine_back` 1 where
-    /// unset. Other formats are returned unchanged.
+    /// unset; for ETC1S its default λ. Other formats are returned unchanged.
     pub fn light_astc(self, format: Format, effort: u8) -> Self {
+        if format == Format::Etc1s {
+            return Self {
+                lambda: ETC1S_DEFAULT_LAMBDA,
+                ..self
+            };
+        }
         if !format.is_astc() {
             return self;
         }
@@ -295,7 +306,9 @@ impl RdoParams {
     /// it searches 128 deep plus the localized search's picks instead.
     pub fn window_for(&self, format: Format) -> usize {
         self.window.unwrap_or(match format {
-            Format::Bc6h | Format::Bc6hSf16 | Format::Bc7 | crate::format::astc!() => 16 * 1024,
+            Format::Bc6h | Format::Bc6hSf16 | Format::Bc7 | Format::Uastc | Format::Etc1s | crate::format::astc!() => {
+                16 * 1024
+            }
             Format::Bc1 | Format::Bc3 | Format::Etc2Rgb | Format::Etc2Rgba | Format::Etc2RgbA1 => 8 * 1024,
             Format::Bc5 | Format::EacRg11 | Format::EacRg11Snorm => 3072,
             Format::Bc4 | Format::EacR11 | Format::EacR11Snorm => 2048,
@@ -367,7 +380,8 @@ impl RdoParams {
             Format::Etc2Rgba | Format::EacR11 | Format::EacRg11 => 256,
             Format::EacR11Snorm | Format::EacRg11Snorm => 256,
             Format::Bc5 | Format::Bc6h | Format::Bc6hSf16 | Format::Etc2Rgb | Format::Etc2RgbA1 => 0,
-            crate::format::astc!() => 0,
+            Format::Uastc => crate::uastc::rdo::REFINE_BACK,
+            Format::Etc1s | crate::format::astc!() => 0,
         })
     }
 
@@ -397,7 +411,11 @@ impl RdoParams {
     /// chunks at a 2 KiB window).
     pub fn chunk_bytes_for(&self, format: Format) -> usize {
         self.chunk_bytes
-            .unwrap_or(if format == Format::Bc7 { 64 * 1024 } else { 16 * 1024 })
+            .unwrap_or(if matches!(format, Format::Bc7 | Format::Uastc) {
+                64 * 1024
+            } else {
+                16 * 1024
+            })
     }
 }
 
@@ -1260,8 +1278,9 @@ fn candidates(
         // No candidates: BC6H errors are not on the 8-bit scale, and the pipeline never runs this
         // RDO for it.
         Format::Bc6h | Format::Bc6hSf16 => {}
-        // `optimize_with_alt` refuses ASTC: its blocks are not 4x4.
-        crate::format::astc!() => unreachable!("{format} has no RDO"),
+        // `optimize_with_alt` refuses ASTC, whose blocks are not 4x4, and ETC1S. UASTC's chunks go to its own
+        // pass.
+        crate::format::astc!() | Format::Uastc | Format::Etc1s => unreachable!("{format} has its own RDO"),
         Format::Etc2Rgb
         | Format::Etc2Rgba
         | Format::Etc2RgbA1
@@ -1684,7 +1703,7 @@ impl FieldsSeen {
 /// Distortion multiplier for smooth blocks: banding on gradients is the most visible RDO artifact.
 /// `1 + (smooth_scale - 1) * k² / (k² + std²)` with `k = smooth_std` and `std` the largest channel
 /// standard deviation: full weight for flat blocks, half the extra at `k`, a long tail beyond it.
-fn smooth_factor(src: &Block, w: &[u32; 4], p: &RdoParams) -> f32 {
+pub(crate) fn smooth_factor(src: &Block, w: &[u32; 4], p: &RdoParams) -> f32 {
     let mut max_std = 0f32;
     for c in 0..4 {
         if w[c] == 0 {
@@ -1745,7 +1764,7 @@ pub(crate) fn normal_factor_of(src: &[Rgba], cx: usize, cy: usize, strength: f32
 /// (clipped at the surface edges), σ² the largest weighted channel's variance in the window.
 /// `None` when the setting is off or the row length unknown (each block then uses
 /// [`smooth_factor`]).
-fn smooth_map(src: &[Block], w: &[u32; 4], p: &RdoParams) -> Option<Vec<f32>> {
+pub(crate) fn smooth_map(src: &[Block], w: &[u32; 4], p: &RdoParams) -> Option<Vec<f32>> {
     let row = p.row;
     if p.smooth_window_std <= 0.0 || row == 0 || !src.len().is_multiple_of(row) {
         return None;
@@ -2559,7 +2578,7 @@ fn optimize_chunk(
         Format::Bc3 | Format::Bc6h | Format::Bc6hSf16 | Format::Bc7 => false,
         Format::Etc2Rgb | Format::Etc2Rgba | Format::Etc2RgbA1 | Format::EacR11 | Format::EacRg11 => false,
         Format::EacR11Snorm | Format::EacRg11Snorm => false,
-        crate::format::astc!() => false,
+        crate::format::astc!() | Format::Uastc | Format::Etc1s => false,
     } && far_back > max_back;
     let mut far = FarEndpoints::new(format, if far_on { blocks.len() } else { 0 }, w);
     // Localized search (BC5's two channels): beyond the nearest `max_back` blocks, shape
@@ -3206,7 +3225,7 @@ fn optimize_chunk(
                 Format::Etc2Rgba => &[(0, 2), (2, 8), (8, 12), (12, 16)],
                 Format::EacR11 | Format::EacR11Snorm => &[(0, 2), (2, 8)],
                 Format::EacRg11 | Format::EacRg11Snorm => &[(0, 2), (2, 8), (8, 10), (10, 16)],
-                crate::format::astc!() => &[(0, 16)],
+                crate::format::astc!() | Format::Uastc | Format::Etc1s => &[(0, 16)],
             };
             let cur = best.1;
             // Each candidate changes one field, so for BC5 it keeps one half of `cur`.
@@ -3609,7 +3628,8 @@ pub fn optimize(format: Format, src: &[Block], blocks: &mut [[u8; 16]], w: &[u32
 /// # Panics
 ///
 /// For ASTC, whose blocks are not the 4x4 source blocks this pass scores against
-/// ([`crate::astc::encode::rdo::optimize`] is its pass).
+/// ([`crate::astc::encode::rdo::optimize`] is its pass), and ETC1S, whose encoder trades error for
+/// size itself ([`crate::etc1s::encode`]).
 pub fn optimize_with_alt(
     format: Format,
     src: &[Block],
@@ -3618,7 +3638,10 @@ pub fn optimize_with_alt(
     w: &[u32; 4],
     p: &RdoParams,
 ) -> RdoStats {
-    assert!(!format.is_astc(), "RDO works on 4x4 blocks; {format} has its own pass");
+    assert!(
+        !format.is_astc() && format != Format::Etc1s,
+        "RDO works on 4x4 blocks; {format} has its own pass"
+    );
     assert_eq!(src.len(), blocks.len());
     if !p.enabled() || blocks.is_empty() {
         return RdoStats {
@@ -3639,7 +3662,10 @@ pub(crate) fn chunk_tasks<'a>(
     w: [u32; 4],
     p: RdoParams,
 ) -> Vec<crate::sched::Task<'a>> {
-    assert!(!format.is_astc(), "RDO works on 4x4 blocks; {format} has its own pass");
+    assert!(
+        !format.is_astc() && format != Format::Etc1s,
+        "RDO works on 4x4 blocks; {format} has its own pass"
+    );
     assert_eq!(src.len(), blocks.len());
     let chunk = (p.chunk_bytes_for(format) / format.block_bytes()).max(1);
     let mut smooth = smooth_map(src, &w, &p);
@@ -3659,7 +3685,13 @@ pub(crate) fn chunk_tasks<'a>(
             let range = k * chunk..k * chunk + s.len();
             let a: Vec<&[[u8; 16]]> = alts.iter().map(|a| &a[range.clone()]).collect();
             let q: Option<Vec<f32>> = smooth.as_ref().map(|m| m[range].to_vec());
-            crate::sched::Task::new(s.len(), move || optimize_chunk(format, s, b, &a, &w, &p, q.as_deref()))
+            crate::sched::Task::new(s.len(), move || {
+                if format == Format::Uastc {
+                    crate::uastc::rdo::optimize_chunk(s, b, &p, q.as_deref())
+                } else {
+                    optimize_chunk(format, s, b, &a, &w, &p, q.as_deref())
+                }
+            })
         })
         .collect()
 }

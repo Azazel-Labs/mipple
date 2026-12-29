@@ -11,7 +11,7 @@
 //! * ETC2 RGB, EAC R11 / RG11, ETC2 RGBA8: the BC1, BC4 / BC5 and BC3 splits, which fit their
 //!   layouts (four header bytes then four selector bytes; base and multiplier/table bytes then
 //!   six index bytes).
-//! * BC6H, ASTC: no field split yet; one stream of whole blocks.
+//! * BC6H, ASTC, UASTC, ETC1S: no field split yet; one stream of whole blocks.
 //! * BC7: mode byte per block (8 = invalid block, stored raw in the escape stream); shape byte
 //!   (partition, or rotation + index selection); endpoint channels one per byte (with the p-bit
 //!   folded in as the low bit for modes with a p-bit per endpoint); shared p-bits (mode 1); index
@@ -42,6 +42,8 @@ fn block(format: Format) -> Block {
         Format::EacR11Snorm => Block::EacR11S,
         Format::EacRg11 => Block::EacRg11,
         Format::EacRg11Snorm => Block::EacRg11S,
+        // One stream of whole 16-byte blocks, as for ASTC (pixelsmelt has no names for these).
+        Format::Uastc | Format::Etc1s => Block::Astc(4, 4),
         crate::format::astc!() => {
             let (w, h) = format.block_dims();
             Block::Astc(w as u8, h as u8)

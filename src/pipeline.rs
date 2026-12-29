@@ -117,12 +117,13 @@ impl EncodeOptions {
     }
 
     /// Whether alpha is treated as transparency ([`Self::alpha`]): only for formats that keep
-    /// alpha (BC3, BC7, ETC2 RGBA8, ASTC) and never for normal maps.
+    /// alpha (BC3, BC7, ETC2 RGBA8, ASTC, UASTC, ETC1S) and never for normal maps.
     pub fn alpha_transparency(&self) -> bool {
         (matches!(
             self.format,
             Format::Bc3 | Format::Bc7 | Format::Etc2Rgba | Format::Etc2RgbA1
-        ) || self.format.is_astc())
+        ) || self.format.is_basis()
+            || self.format.is_astc())
             && !self.normal_map
             && match self.alpha {
                 AlphaMode::Auto => self.srgb,
@@ -327,6 +328,13 @@ fn encode_surface_raw(surface: &Surface, format: Format, opts: BlockOpts) -> Vec
         Format::EacRg11 => crate::eac::encode_surface(surface, (0, 2), crate::eac::Kind::R11, opts.effort),
         Format::EacR11Snorm => crate::eac::encode_surface(surface, (0, 1), crate::eac::Kind::R11Snorm, opts.effort),
         Format::EacRg11Snorm => crate::eac::encode_surface(surface, (0, 2), crate::eac::Kind::R11Snorm, opts.effort),
+        Format::Uastc => crate::uastc::encode_surface(surface, opts.effort),
+        // As good as its codebooks allow: `encode` does not come here, since λ and the other levels
+        // take part in this encode from the start.
+        Format::Etc1s => {
+            let p = RdoParams::with_lambda(0.0);
+            crate::etc1s::encode::encode_levels(&[surface], surface.has_alpha(), opts.effort, &p).swap_remove(0)
+        }
         crate::format::astc!() => {
             let (bw, bh) = format.block_dims();
             crate::astc::encode::encode_surface(surface, bw, bh, opts.srgb, opts.effort, opts.luma_alpha)
@@ -415,8 +423,13 @@ pub fn prepare<'a>(surface: &'a Surface, opts: &EncodeOptions) -> Vec<Cow<'a, Su
 fn rdo_params(opts: &EncodeOptions) -> RdoParams {
     RdoParams {
         reduce_entropy: opts.rdo.reduce_entropy || opts.block_opts().reduce_entropy,
-        // The 8-bit RDO does not apply to BC6H, whose own pass runs in `encode_hdr`.
-        lambda: if opts.format.is_bc6h() { 0.0 } else { opts.rdo.lambda },
+        // The 8-bit RDO does not apply to BC6H, whose own pass runs in `encode_hdr`, or to ETC1S,
+        // whose encoder weighs λ itself.
+        lambda: if opts.format.is_bc6h() || opts.format == Format::Etc1s {
+            0.0
+        } else {
+            opts.rdo.lambda
+        },
         normal_map: opts.normal_map,
         ..opts.rdo
     }
@@ -549,9 +562,14 @@ fn encode_with<B: FnMut(usize, &Surface) -> Option<Vec<u8>>>(
     let t0 = Instant::now();
     // GPU bases first (in order), then every level's CPU base at once: a small level's encode
     // does not fill the threads by itself.
+    let all_opts: Vec<&EncodeOptions> = textures.iter().map(|t| t.1).collect();
     let mut items = Vec::new();
     for (ti, (levels, _, gpu, base)) in textures.iter_mut().enumerate() {
         let levels: &[Cow<'_, Surface>] = levels;
+        if all_opts[ti].format == Format::Etc1s {
+            // Its levels share codebooks: below, all at once.
+            continue;
+        }
         for (i, level) in levels.iter().enumerate() {
             let on_gpu = base(i, level);
             if on_gpu.is_some() {
@@ -560,17 +578,24 @@ fn encode_with<B: FnMut(usize, &Surface) -> Option<Vec<u8>>>(
             items.push((ti, level, on_gpu));
         }
     }
-    let all_opts: Vec<&EncodeOptions> = textures.iter().map(|t| t.1).collect();
     let base_one = |(ti, level, on_gpu): (usize, &Cow<'_, Surface>, Option<Vec<u8>>)| {
         let opts = all_opts[ti];
         (ti, base_work(level, opts, rdo_params(opts).enabled(), on_gpu))
     };
     let flat: Vec<(usize, Work)> = items.into_par_iter().map(base_one).collect();
-    let base_secs = t0.elapsed().as_secs_f64();
     let mut works: Vec<Vec<Work>> = textures.iter().map(|_| Vec::new()).collect();
     for (ti, w) in flat {
         works[ti].push(w);
     }
+    for ((levels, opts, _, _), w) in textures.iter().zip(&mut works) {
+        if opts.format == Format::Etc1s {
+            let refs: Vec<&Surface> = levels.iter().map(|l| &**l).collect();
+            let alpha = refs.iter().any(|l| l.has_alpha());
+            let data = crate::etc1s::encode::encode_levels(&refs, alpha, opts.effort, &opts.rdo);
+            w.extend(data.into_iter().map(Work::Raw));
+        }
+    }
+    let base_secs = t0.elapsed().as_secs_f64();
     for r in &mut reports {
         r.base_secs = base_secs;
     }

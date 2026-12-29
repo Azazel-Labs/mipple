@@ -39,11 +39,17 @@ fn parses_with_ktx2_crate() {
                 let bytes = ktx2::write(&tex, zstd, Some("--test"), ktx2::PrepMode::Off).unwrap();
                 let r = ::ktx2::Reader::new(&bytes[..]).expect("ktx2 crate rejected our file");
                 let h = r.header();
-                assert_eq!(h.format.map(|f| f.value()), Some(format.vk_format(srgb)));
+                // Basis Universal has no Vulkan formats: the crate reads 0 as none.
+                let vk = Some(format.vk_format(srgb)).filter(|&v| v != 0);
+                assert_eq!(h.format.map(|f| f.value()), vk);
                 assert_eq!((h.pixel_width, h.pixel_height, h.pixel_depth), (72, 72, 0));
                 assert_eq!((h.layer_count, h.face_count, h.level_count), (0, 1, 7));
                 assert_eq!(h.type_size, 1);
-                assert_eq!(h.supercompression_scheme.is_some(), zstd.is_some());
+                let lz = format == Format::Etc1s;
+                assert_eq!(h.supercompression_scheme.is_some(), zstd.is_some() || lz);
+                if lz {
+                    assert_eq!(h.supercompression_scheme, Some(::ktx2::SupercompressionScheme::BasisLZ));
+                }
                 // The spec stores KTXwriter as a NUL-terminated string; the crate returns it raw.
                 let writer = r.writer().map(|s| s.trim_end_matches('\0'));
                 assert_eq!(writer, Some(concat!("mipple v", env!("CARGO_PKG_VERSION"))));
@@ -55,6 +61,15 @@ fn parses_with_ktx2_crate() {
                     ::ktx2::TransferFunction::Linear
                 };
                 assert_eq!(dfd.transfer_function, Some(want_tf));
+                if format == Format::Uastc {
+                    assert_eq!(dfd.color_model, Some(::ktx2::ColorModel::UASTC));
+                }
+                if lz {
+                    assert_eq!(dfd.color_model, Some(::ktx2::ColorModel::ETC1S));
+                    assert_eq!(dfd.bytes_planes[0], 0);
+                    // `roundtrip_raw_and_zstd` reads its levels.
+                    continue;
+                }
                 assert_eq!(
                     dfd.bytes_planes[0],
                     if zstd.is_some() { 0 } else { format.block_bytes() as u8 }
@@ -74,7 +89,8 @@ fn parses_with_ktx2_crate() {
 
 #[test]
 fn dfd_matches_ktx2_crate_generator() {
-    for format in Format::ALL {
+    // That generator works from the Vulkan format, which Basis Universal lacks.
+    for format in Format::ALL.into_iter().filter(|&f| !f.is_basis()) {
         for srgb in [false, true] {
             if srgb && !format.supports_srgb() {
                 continue;
@@ -82,9 +98,56 @@ fn dfd_matches_ktx2_crate_generator() {
             let vk = ::ktx2::Format::new(format.vk_format(srgb)).unwrap();
             let (basic, type_size) = ::ktx2::dfd::Basic::from_format(vk).unwrap();
             assert_eq!(type_size, 1);
-            let ours = ktx2::build_dfd(format, srgb, false);
+            let ours = ktx2::build_dfd(format, srgb, false, false);
             // ours = dfdTotalSize (4) + block header (8) + basic block body.
             assert_eq!(&ours[12..], &basic.to_vec()[..], "{format} srgb={srgb}");
+        }
+    }
+}
+
+/// UASTC's descriptor is the only place that names it, and it says whether there is alpha.
+#[test]
+fn uastc_descriptor() {
+    for (img, channel) in [(synth::bricks(64), 0u8), (synth::ui_alpha(64), 3)] {
+        for srgb in [false, true] {
+            let mut opts = EncodeOptions::new(Format::Uastc);
+            opts.effort = 0;
+            opts.srgb = srgb;
+            let tex = pipeline::encode(&img, &opts).0;
+            let bytes = ktx2::write(&tex, Some(3), None, ktx2::PrepMode::Off).unwrap();
+            let h = ktx2::read_header(&bytes).unwrap();
+            assert_eq!((h.vk_format, h.format()), (0, Some((Format::Uastc, srgb))));
+            // One sample of 128 bits: its length less one, then its channel.
+            let dfd = u32::from_le_bytes(bytes[48..52].try_into().unwrap()) as usize;
+            assert_eq!(bytes[dfd + 28..dfd + 32], [0, 0, 127, channel]);
+        }
+    }
+}
+
+/// ETC1S stores alpha only if there is some, and damaged files are errors or other pictures, never
+/// panics.
+#[test]
+fn etc1s_files() {
+    for (img, samples) in [(synth::bricks(64), 1u32), (synth::ui_alpha(64), 2)] {
+        for srgb in [false, true] {
+            let mut opts = EncodeOptions::new(Format::Etc1s);
+            opts.effort = 0;
+            opts.srgb = srgb;
+            let tex = pipeline::encode(&img, &opts).0;
+            let bytes = ktx2::write(&tex, Some(3), None, ktx2::PrepMode::On).unwrap();
+            assert_eq!(ktx2::read(&bytes).unwrap(), tex);
+            let h = ktx2::read_header(&bytes).unwrap();
+            assert_eq!((h.vk_format, h.scheme), (0, ktx2::SCHEME_BASISLZ));
+            assert_eq!(h.format(), Some((Format::Etc1s, srgb)));
+            assert_eq!(h.global.0 % 8, 0);
+            let dfd_len = u32::from_le_bytes(bytes[52..56].try_into().unwrap());
+            assert_eq!(dfd_len, 4 + 24 + 16 * samples);
+            for at in (0..bytes.len()).step_by(7) {
+                let mut b = bytes.clone();
+                b[at] ^= 0x41;
+                let _ = ktx2::read(&b);
+                assert!(ktx2::read(&bytes[..at]).is_err());
+            }
         }
     }
 }
@@ -110,7 +173,8 @@ fn mip_data_is_stored_smallest_first() {
 #[test]
 fn prep_roundtrips_through_ktx2() {
     let src = mipple::synth::bricks(64);
-    for format in Format::ALL {
+    // ETC1S comes compressed.
+    for format in Format::ALL.into_iter().filter(|&f| f != Format::Etc1s) {
         let (tex, _) = pipeline::encode(&src, &EncodeOptions::new(format));
         for prep in [ktx2::PrepMode::On, ktx2::PrepMode::Auto] {
             let bytes = ktx2::write(&tex, Some(19), None, prep).unwrap();

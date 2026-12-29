@@ -1,7 +1,7 @@
 //! Output format dispatch.
 
 use crate::surface::Block;
-use crate::{bc1, bc3, bc4, bc6h, bc7, eac, etc};
+use crate::{bc1, bc3, bc4, bc6h, bc7, eac, etc, etc1s, uastc};
 
 /// What [`Format::encode_block`] and [`Format::decode_block`] panic with for ASTC.
 const NOT_4X4: &str = "ASTC blocks are not 4x4 texels: encode whole surfaces (pipeline::encode, \
@@ -167,6 +167,13 @@ pub enum Format {
     /// ASTC LDR with a 12x12 footprint: 0.89 bpp RGB/RGBA.
     #[cfg_attr(feature = "cli", value(name = "astc-12x12"))]
     Astc12x12,
+    /// UASTC LDR 4x4: 8 bpp RGB/RGBA that a Basis Universal loader transcodes to ASTC, BC7, ETC2,
+    /// BC1/BC3 and others ([`crate::uastc`]). KTX2 only.
+    Uastc,
+    /// ETC1S: RGB/RGBA at about 1 bpp or less in the file (BasisLZ), that a Basis Universal loader
+    /// transcodes to a 4 or 8 bpp format of the GPU's ([`crate::etc1s`]). λ sets its size. KTX2
+    /// only.
+    Etc1s,
 }
 
 /// Matches every ASTC [`Format`] (each 2D LDR footprint).
@@ -191,7 +198,7 @@ macro_rules! astc {
 pub(crate) use astc;
 
 impl Format {
-    pub const ALL: [Format; 28] = [
+    pub const ALL: [Format; 30] = [
         Format::Bc1,
         Format::Bc3,
         Format::Bc4,
@@ -220,6 +227,8 @@ impl Format {
         Format::Astc10x10,
         Format::Astc12x10,
         Format::Astc12x12,
+        Format::Uastc,
+        Format::Etc1s,
     ];
 
     pub fn name(self) -> &'static str {
@@ -252,6 +261,8 @@ impl Format {
             Format::Astc10x10 => "astc-10x10",
             Format::Astc12x10 => "astc-12x10",
             Format::Astc12x12 => "astc-12x12",
+            Format::Uastc => "uastc",
+            Format::Etc1s => "etc1s",
         }
     }
 
@@ -287,6 +298,11 @@ impl Format {
         matches!(self, astc!())
     }
 
+    /// Whether this is a Basis Universal format, which no GPU reads: a loader transcodes it.
+    pub fn is_basis(self) -> bool {
+        matches!(self, Format::Uastc | Format::Etc1s)
+    }
+
     /// Texels across and down one block: 4x4, or the ASTC footprint.
     pub fn block_dims(self) -> (u32, u32) {
         match self {
@@ -319,7 +335,7 @@ impl Format {
             | Format::Etc2Rgba
             | Format::EacRg11
             | Format::EacRg11Snorm => 16,
-            astc!() => 16,
+            astc!() | Format::Uastc | Format::Etc1s => 16,
         }
     }
 
@@ -348,7 +364,8 @@ impl Format {
         matches!(
             self,
             Format::Bc1 | Format::Bc3 | Format::Bc7 | Format::Etc2Rgb | Format::Etc2Rgba | Format::Etc2RgbA1
-        ) || self.is_astc()
+        ) || self.is_basis()
+            || self.is_astc()
     }
 
     /// Vulkan `VkFormat` value, as stored in a KTX2 header.
@@ -402,6 +419,8 @@ impl Format {
             (Format::Astc12x10, true) => 182,  // VK_FORMAT_ASTC_12x10_SRGB_BLOCK
             (Format::Astc12x12, false) => 183, // VK_FORMAT_ASTC_12x12_UNORM_BLOCK
             (Format::Astc12x12, true) => 184,  // VK_FORMAT_ASTC_12x12_SRGB_BLOCK
+            // VK_FORMAT_UNDEFINED: only the data format descriptor names it.
+            (Format::Uastc | Format::Etc1s, _) => 0,
         }
     }
 
@@ -476,7 +495,7 @@ impl Format {
             Format::Etc2Rgba | Format::Etc2RgbA1 => [1, 1, 1, 1],
             Format::EacR11 | Format::EacR11Snorm => [1, 0, 0, 0],
             Format::EacRg11 | Format::EacRg11Snorm => [1, 1, 0, 0],
-            astc!() => [1, 1, 1, 1],
+            astc!() | Format::Uastc | Format::Etc1s => [1, 1, 1, 1],
         }
     }
 
@@ -488,8 +507,8 @@ impl Format {
             Format::Bc5 | Format::EacRg11 | Format::EacRg11Snorm => vec![0, 1],
             Format::Bc3 | Format::Bc7 | Format::Etc2Rgba | Format::Etc2RgbA1 if has_alpha => vec![0, 1, 2, 3],
             Format::Bc3 | Format::Bc7 | Format::Etc2Rgba | Format::Etc2RgbA1 => vec![0, 1, 2],
-            astc!() if has_alpha => vec![0, 1, 2, 3],
-            astc!() => vec![0, 1, 2],
+            astc!() | Format::Uastc | Format::Etc1s if has_alpha => vec![0, 1, 2, 3],
+            astc!() | Format::Uastc | Format::Etc1s => vec![0, 1, 2],
         }
     }
 
@@ -525,6 +544,8 @@ impl Format {
                     out[c * 8..c * 8 + 8].copy_from_slice(&eac::encode_kind(&bc4::channel(px, c), kind, effort));
                 }
             }
+            Format::Uastc => out = uastc::encode_block(px, effort),
+            Format::Etc1s => out = etc1s::encode::encode_block(px),
             astc!() => panic!("{self}: {NOT_4X4}"),
         }
         out
@@ -548,6 +569,8 @@ impl Format {
             Format::Etc2RgbA1 => etc::decode_a1(raw, out),
             Format::EacR11 | Format::EacR11Snorm => eac::decode_r11_block(raw, out, self.is_signed()),
             Format::EacRg11 | Format::EacRg11Snorm => eac::decode_rg11_block(raw, out, self.is_signed()),
+            Format::Uastc => uastc::decode(raw, out),
+            Format::Etc1s => etc1s::decode(raw, out),
             astc!() => panic!("{self}: {NOT_4X4}"),
         }
     }
@@ -565,6 +588,6 @@ impl std::str::FromStr for Format {
         Format::ALL
             .into_iter()
             .find(|f| f.name().eq_ignore_ascii_case(s))
-            .ok_or_else(|| format!("unknown format '{s}' (expected bc1, bc3, bc4, bc5, bc6h, bc6h-sf16, bc7, etc2-rgb, etc2-rgba, etc2-rgb-a1, eac-r11, eac-rg11, eac-r11-snorm, eac-rg11-snorm, astc-4x4 ... astc-12x12)"))
+            .ok_or_else(|| format!("unknown format '{s}' (expected bc1, bc3, bc4, bc5, bc6h, bc6h-sf16, bc7, etc2-rgb, etc2-rgba, etc2-rgb-a1, eac-r11, eac-rg11, eac-r11-snorm, eac-rg11-snorm, astc-4x4 ... astc-12x12, uastc, etc1s)"))
     }
 }

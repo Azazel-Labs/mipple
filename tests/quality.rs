@@ -44,8 +44,9 @@ fn higher_effort_is_not_worse() {
 #[test]
 fn rdo_trades_quality_for_size() {
     for (name, img) in corpus(128) {
-        // ASTC's blocks are not 4x4: its pass has its own tests.
-        for format in Format::ALL.into_iter().filter(|f| !f.is_astc()) {
+        // ASTC's blocks are not 4x4, and ETC1S has no separate pass: their own tests cover them.
+        let own = |f: Format| f.is_astc() || f == Format::Etc1s;
+        for format in Format::ALL.into_iter().filter(|&f| !own(f)) {
             let w = format.error_weights();
             let (src, base) = encode_base(&img, format, 1);
             let base_data = flatten(format, &base);

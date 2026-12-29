@@ -11,7 +11,7 @@
 
 mod batch;
 pub mod fast;
-mod partition;
+pub(crate) mod partition;
 pub use batch::encode_batch;
 pub(crate) mod tables;
 

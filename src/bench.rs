@@ -116,6 +116,27 @@ pub fn deflate_len(data: &[u8], level: u32) -> Result<usize> {
     Ok(e.finish()?.len())
 }
 
+/// Sizes of a level's blocks after Zstd and after Deflate. ETC1S comes compressed (BasisLZ), so it
+/// has one size.
+fn packed_sizes(
+    format: Format,
+    data: &[u8],
+    (width, height): (u32, u32),
+    zstd_level: i32,
+    deflate_level: u32,
+) -> Result<(usize, usize)> {
+    if format == Format::Etc1s {
+        let (nx, ny) = format.blocks_xy(width, height);
+        let n = crate::etc1s::packed_len(&[(nx as usize, ny as usize, data)])
+            .context("not ETC1S blocks, or too many different ones for BasisLZ")?;
+        return Ok((n, n));
+    }
+    Ok((
+        zstd::bulk::compress(data, zstd_level)?.len(),
+        deflate_len(data, deflate_level)?,
+    ))
+}
+
 /// (PSNR over stored channels, SSIM, normal angular error) for a decoded image.
 pub fn quality(format: Format, source: &Surface, dec: &Surface, normal: bool) -> (f64, f64, Option<f64>) {
     // An ASTC normal map keeps X and Y only ([`decode_blocks`] puts them back in red and green).
@@ -136,7 +157,7 @@ pub fn quality(format: Format, source: &Surface, dec: &Surface, normal: bool) ->
         | Format::Etc2Rgb
         | Format::Etc2Rgba
         | Format::Etc2RgbA1 => metrics::ssim_luma(source, dec),
-        crate::format::astc!() => metrics::ssim_luma(source, dec),
+        crate::format::astc!() | Format::Uastc | Format::Etc1s => metrics::ssim_luma(source, dec),
         Format::Bc4 | Format::EacR11 | Format::EacR11Snorm => metrics::ssim_channel(source, dec, 0),
         Format::Bc5 | Format::EacRg11 | Format::EacRg11Snorm => {
             (metrics::ssim_channel(source, dec, 0) + metrics::ssim_channel(source, dec, 1)) / 2.0
@@ -180,8 +201,8 @@ pub fn score(
     let data = &tex.levels[0].data;
     let dec = decode_blocks(tex.format, data, tex.width, tex.height, tex.srgb, normal);
     let (psnr, ssim, normal_deg) = quality(tex.format, source, &dec, normal);
-    let zstd_bytes = zstd::bulk::compress(data, zstd_level)?.len();
-    let deflate_bytes = deflate_len(data, deflate_level)?;
+    let size = (tex.width, tex.height);
+    let (zstd_bytes, deflate_bytes) = packed_sizes(tex.format, data, size, zstd_level, deflate_level)?;
     let texels = tex.width as f64 * tex.height as f64;
     Ok(Score {
         psnr,
@@ -278,7 +299,12 @@ pub fn run_images(
                         srgb,
                         luma_alpha: la,
                     };
-                    let (base, alts) = rdo_bases(enc_surface, enc_src, format, opts, rdo_on);
+                    let (base, alts) = if format == Format::Etc1s {
+                        // Encoded below: λ takes part from the start.
+                        Default::default()
+                    } else {
+                        rdo_bases(enc_surface, enc_src, format, opts, rdo_on)
+                    };
                     *slot = Some((base, alts, t0.elapsed().as_secs_f64()));
                 }
                 let (base, alts, base_secs) = slot.as_ref().unwrap();
@@ -293,7 +319,15 @@ pub fn run_images(
                     ..cfg.rdo
                 };
                 let t1 = Instant::now();
-                let (stats, data) = if params.enabled() && format.is_astc() {
+                let (stats, data) = if format == Format::Etc1s {
+                    let alpha = surface.has_alpha();
+                    let data = crate::etc1s::encode::encode_levels(&[surface], alpha, cfg.effort, &params);
+                    let stats = RdoStats {
+                        blocks: src.len(),
+                        ..Default::default()
+                    };
+                    (stats, data.into_iter().flatten().collect())
+                } else if params.enabled() && format.is_astc() {
                     let mut data = flatten(format, &blocks);
                     let stats = crate::astc::encode::rdo::optimize(format, enc_surface, srgb, &mut data, &params);
                     (stats, data)
@@ -308,8 +342,8 @@ pub fn run_images(
                     (stats, flatten(format, &blocks))
                 };
                 let rdo_secs = t1.elapsed().as_secs_f64();
-                let zstd_bytes = zstd::bulk::compress(&data, cfg.zstd_level)?.len();
-                let deflate_bytes = deflate_len(&data, cfg.deflate_level)?;
+                let size = (surface.width, surface.height);
+                let (zstd_bytes, deflate_bytes) = packed_sizes(format, &data, size, cfg.zstd_level, cfg.deflate_level)?;
                 let dec = decode_blocks(format, &data, surface.width, surface.height, srgb, normal);
                 let (psnr, ssim, normal_deg) = quality(format, surface, &dec, normal);
                 let lit_db = normal.then(|| metrics::normal_lit_psnr(surface, &dec));

@@ -14,7 +14,7 @@ use std::time::Instant;
 #[command(
     name = "mipple",
     version,
-    about = "Rate-distortion optimized GPU texture encoder (BC1/BC3/BC4/BC5/BC6H/BC7, ETC2/EAC, ASTC → KTX2)"
+    about = "Rate-distortion optimized GPU texture encoder (BC1/BC3/BC4/BC5/BC6H/BC7, ETC2/EAC, ASTC, Basis Universal UASTC/ETC1S → KTX2)"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -106,7 +106,7 @@ struct AstcDecodeArgs {
 
 #[derive(Args, Clone)]
 struct RdoArgs {
-    /// LZ window the rate model searches, in bytes [default: 16384 for BC7, 8192 for BC1/BC3/ETC2,
+    /// LZ window the rate model searches, in bytes [default: 16384 for BC7 and UASTC, 8192 for BC1/BC3/ETC2,
     /// 3072 for BC5/EAC RG11, 2048 for BC4/EAC R11].
     #[arg(long)]
     window: Option<usize>,
@@ -120,8 +120,8 @@ struct RdoArgs {
     span_back: Option<usize>,
     /// Previous blocks whose single fields are tried in the chosen block after the search
     /// (0 disables) [default: 256 for BC1/BC3/BC4, ETC2 RGBA and EAC, 64 for BC7, 0 for BC5
-    /// and ETC2 RGB]. For ASTC, how far back earlier heads are re-weighted and earlier weights
-    /// refitted [default: 256].
+    /// and ETC2 RGB]. For ASTC and UASTC, how far back earlier heads are re-weighted and earlier weights
+    /// refitted [default: 256, for UASTC 64].
     #[arg(long)]
     refine_back: Option<usize>,
     /// Beyond --max-back, earlier blocks whose endpoints are tried re-indexed, each distinct pair
@@ -141,7 +141,7 @@ struct RdoArgs {
     #[arg(long)]
     local_m: Option<usize>,
     /// Bytes per independently optimized chunk (the unit of parallelism; matches are not
-    /// searched across chunks) [default: 65536 for BC7, 16384 otherwise].
+    /// searched across chunks) [default: 65536 for BC7 and UASTC, 16384 otherwise].
     #[arg(long)]
     chunk_bytes: Option<usize>,
     /// Deferred decision: when a block's runner-up scores within this fraction of its best, the
@@ -234,7 +234,7 @@ struct EncodeArgs {
     /// instead of sRGB).
     #[arg(long, conflicts_with = "srgb")]
     linear: bool,
-    /// Treat the input as sRGB color (default for BC1/BC3/BC7, ETC2 and ASTC). For ASTC this is
+    /// Treat the input as sRGB color (default for BC1/BC3/BC7, ETC2, ASTC, UASTC and ETC1S). For ASTC this is
     /// also the decode mode the blocks are encoded for.
     #[arg(long)]
     srgb: bool,
@@ -253,7 +253,7 @@ struct EncodeArgs {
     no_mips: bool,
     /// What alpha means. transparency: the colour under alpha 0 is bled from the visible colour
     /// around it (no dark mip fringes) and costs no bits; data: an independent channel; auto:
-    /// transparency for BC3, BC7, ETC2 RGBA8 and ASTC colour textures.
+    /// transparency for BC3, BC7, ETC2 RGBA8, ASTC, UASTC and ETC1S colour textures.
     #[arg(long, value_enum, default_value_t = mipple::alpha::AlphaMode::Auto)]
     alpha: mipple::alpha::AlphaMode,
     /// Alpha-test cutoff (0-1) whose coverage every mip keeps, for cutouts (foliage, fences)
@@ -409,7 +409,7 @@ fn main() -> Result<()> {
                 return Ok(());
             }
             let h = ktx2::read_header(&bytes)?;
-            let fmt = Format::from_vk(h.vk_format).map_or_else(
+            let fmt = h.format().map_or_else(
                 || "unsupported".into(),
                 |(f, s)| format!("{f}{}", if s { " sRGB" } else { "" }),
             );
@@ -789,7 +789,7 @@ fn encode(a: EncodeArgs) -> Result<()> {
     let is_astc_file = has_ext(&outputs[0], "astc");
     if is_dds && !dds::supports(a.format) {
         bail!(
-            "DDS has no {} format (it carries BC formats only, not ETC2, EAC or ASTC); write KTX2 instead",
+            "DDS has no {} format (it carries BC formats only, not ETC2, EAC, ASTC or Basis Universal); write KTX2 instead",
             a.format
         );
     }
@@ -876,7 +876,12 @@ fn write_encoded(
     let is_dds = has_ext(output, "dds");
     let is_astc_file = has_ext(output, "astc");
     let zstd = (a.zstd > 0).then_some(a.zstd);
-    let sc_params = if a.format.is_astc() {
+    let sc_params = if a.format == Format::Etc1s {
+        format!(
+            "--format {} --effort {} --lambda {}",
+            a.format, a.effort, opts.rdo.lambda
+        )
+    } else if a.format.is_astc() {
         // No entropy reduction.
         format!(
             "--format {} --effort {} --lambda {} --window {} --zstd {}",
@@ -962,7 +967,9 @@ fn write_encoded(
             String::new()
         }
     );
-    if opts.rdo.enabled() {
+    if a.format == Format::Etc1s {
+        println!("  ETC1S λ={} (a higher λ makes a smaller file)", opts.rdo.lambda);
+    } else if opts.rdo.enabled() {
         let r = &report.rdo;
         println!(
             "  RDO λ={}: {:.1}% of blocks changed, model estimate {:.0} -> {:.0} bits",

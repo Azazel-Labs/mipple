@@ -17,7 +17,8 @@ A rate-distortion optimized GPU texture encoder in Rust. It writes standard **BC
 blocks, tuned so Zstd or Deflate shrink them further, plus **BC6H** for HDR and **ETC2 / EAC** and **ASTC**
 (every 2D footprint, 4x4 to 12x12) for mobile.
 Output goes to **KTX2** with optional Zstd supercompression. GPUs read it directly; nothing new runs at load
-time.
+time. For one file that serves every GPU, it also writes **Basis Universal** textures (UASTC and ETC1S), which a
+Basis Universal loader turns into the format each GPU has.
 
 <img src="docs/img/rdo.webp" alt="Animation: mipple's BC7 RDO sweeps Kodak 23 block by block, re-encoding blocks to copy or share bytes with earlier ones; Zstd size falls from 7.42 to 3.35 bits per texel while PSNR goes from 47.4 to 42.5 dB" width="100%">
 
@@ -146,7 +147,7 @@ Open the folder and accept the recommended extensions (rust-analyzer, CodeLLDB, 
 
 | Command | What it does |
 | --- | --- |
-| `encode IN -o OUT.ktx2\|OUT.dds\|OUT.astc [-f bc7] [-e 0-9] [-l λ] [--entropy off\|on\|auto] [--role albedo\|normal\|mask] [--no-mips] [--alpha auto\|transparency\|data] [--alpha-cutoff C] [--zstd N]` | Encode with mips, optional RDO (ASTC: a light pass by default, `-l 0` for none); KTX2 (Zstd level N, 0 = raw), DDS or `.astc` (one level) by extension (ETC2/EAC: KTX2 only; ASTC: KTX2 or `.astc`) |
+| `encode IN -o OUT.ktx2\|OUT.dds\|OUT.astc [-f bc7] [-e 0-9] [-l λ] [--entropy off\|on\|auto] [--role albedo\|normal\|mask] [--no-mips] [--alpha auto\|transparency\|data] [--alpha-cutoff C] [--zstd N]` | Encode with mips, optional RDO (ASTC: a light pass by default, `-l 0` for none); KTX2 (Zstd level N, 0 = raw), DDS or `.astc` (one level) by extension (ETC2/EAC, `uastc`, `etc1s`: KTX2 only; ASTC: KTX2 or `.astc`). `etc1s` ignores `--zstd`; its `-l` sets the file size (default 3) |
 | `decode IN.ktx2\|IN.dds\|IN.astc -o OUT.png [--level N] [--normal] [--astc-linear]` | Decode one mip level (a `.astc` file records no sRGB flag: it decodes as sRGB unless `--astc-linear`) |
 | `info IN.ktx2\|IN.astc` | Header, per-level offsets and sizes, key/value data |
 | `compare A B [--normal]` | PSNR (RGB, per channel, luma), SSIM, normal angular error |
@@ -195,6 +196,9 @@ WebGPU and win (BC7 effort 5: 42 vs 902 ms for a 512² mip chain in Chrome). Car
   12x12; `-l 0` turns it off): at effort 5 it costs 0.005-0.021 dB PSNR for Zstd files 0.7-2.8% smaller at
   4x4 to 8x8.
   CPU only; its RDO pass reads the surface itself (blocks are not 4x4).
+- Basis Universal textures in KTX2, written in Rust from the public-domain specifications, with no code from or
+  dependency on the reference encoder: `-f uastc` (8 bpp, high quality, with an RDO pass and Zstd) and `-f etc1s`
+  (small files, BasisLZ). CPU only; no HDR and no video.
 - An RDO pass shared by all formats, with an LZ rate model, smooth-block protection, a per-block error cap,
   and a real-Zstd check that reverts any chunk RDO didn't shrink.
 - A KTX2 writer and reader with a DFD byte-identical to the `ktx2` crate's.

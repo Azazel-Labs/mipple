@@ -37,6 +37,8 @@ image ─► mips ─► base encode (parallel) ─► RDO (per 16/64 KiB chunk,
 | `src/etc.rs` | ETC2 RGB decoder and encoder (individual, differential, T, H and planar modes), ETC2 RGB A1 (punch-through alpha), RDO helpers (re-select, selector refit) |
 | `src/eac.rs` | EAC decoder and encoder: the ETC2 RGBA8 alpha half and EAC R11 / RG11 (unsigned and signed), RDO helpers (re-index, refit) |
 | `src/astc/` | ASTC LDR: block layout, integer sequence encoding and unquantization (`mod.rs`), decoder for every 2D footprint (`decode.rs`), whole-surface encoder for every 2D footprint (`encode.rs`) and its RDO pass (`encode/rdo.rs`), SSE2 lanes for its error kernels (`lanes.rs`), the `.astc` container (`file.rs`) |
+| `src/uastc/` | UASTC LDR 4x4 (Basis Universal): mode tables (`tables.rs`), block pack/unpack, decode and transcodes to ASTC and BC7 (`mod.rs`), encoder (`encode.rs`), the BC1 and ETC hints a block carries (`hints.rs`) and its RDO pass (`rdo.rs`) |
+| `src/etc1s/` | ETC1S (Basis Universal): blocks (`mod.rs`), the codebook encoder (`encode.rs`), and BasisLZ, its lossless coding (`codec.rs`), on Huffman-coded bit streams (`bits.rs`) |
 | `src/format.rs` | `Format` enum (block footprint and size, vkFormat, error weights, 4x4 encode/decode dispatch) and `BlockOpts` |
 | `src/rdo.rs` | The RDO pass and `LzModel` rate estimator |
 | `src/sched.rs` | One longest-first pool for every level's (and every input's) RDO chunks |
@@ -44,7 +46,7 @@ image ─► mips ─► base encode (parallel) ─► RDO (per 16/64 KiB chunk,
 | `src/prep.rs` | Lossless field-split transform of BC blocks into per-field streams for the downstream LZ, with its inverse; pixelsmelt does the work, so loaders can undo it without mipple |
 | `src/pipeline.rs` | Encode/decode a whole texture (mips → blocks → RDO → `EncodedTexture`) |
 | `src/gpu/` | Optional wgpu backend (native, and WebGPU on wasm32): adapter probe, kernel dispatch and readback, one submission and one readback per batch of surfaces, async underneath for the browser (`mod.rs`); WGSL ports of the CPU encoders that write the same blocks (`bc1.wgsl`: BC1 efforts 0-1; `bc4.wgsl`: BC4/BC5; `bc7.wgsl`: BC7 efforts 0-5, mode 6 with refits and mode 1 on estimated or ranked partitions, ±1 endpoint refinement) |
-| `src/ktx2.rs` | KTX2 writer/reader (DFD, key/value data, smallest-mip-first layout, Zstd scheme 2) |
+| `src/ktx2.rs` | KTX2 writer/reader (DFD, key/value data, smallest-mip-first layout, Zstd scheme 2, BasisLZ scheme 1) |
 | `src/dds.rs` | DDS reader (legacy FourCC + DX10) and DX10 writer, for scoring other encoders' output |
 | `src/metrics.rs` | PSNR, luma PSNR, SSIM, normal-map angular error |
 | `src/bench.rs` | Corpus × format × λ benchmark, CSV + Markdown summary; `score` grades any encoded file |
@@ -164,6 +166,26 @@ and Y to alpha after the mips (`rrrg`, astcenc `-normal`'s layout), gray blocks 
 luminance+alpha endpoints (CEM 4: one to three partitions, or one partition with Y on its own weight
 plane), and KTX2 files carry `KTXswizzle` `ga01`. Output goes to KTX2 (vkFormat 157-184, DFD color model
 ASTC) or, one level only, a `.astc` file; DDS refuses it. No GPU kernel yet.
+
+**UASTC** (`uastc/`): a 16-byte block in one of 19 modes, each a subset of ASTC 4x4 that also maps onto a BC7
+mode, plus hints that let a loader make BC1 and ETC blocks without searching. Each candidate mode is fitted as ASTC's
+blocks are (a line per partition, least-squares rounds, endpoint descent), and the final pick weighs the error
+of the ASTC and the BC7 a loader would make, since those are what GPUs read. The hints are chosen as the
+published reference transcoder will apply them.
+
+**ETC1S** (`etc1s/`): an ETC1 block with one 5:5:5 color, one intensity table and 16 two-bit selectors, where the
+colors ("endpoints") and the selector patterns come from two codebooks shared by every mip level. Alpha is a
+second plane of blocks. What a block costs depends on the others, so there is no base encode followed by RDO:
+the encoder is entropy-constrained vector quantization, minimizing `error / 16 + λ · bits`. It alternates between
+giving each block its cheapest code and moving each code to the best value for its blocks: first for
+endpoints, then for selectors, then for both together with bit costs measured on the actual coder (neighbor
+prediction, index differences, the selector history). λ alone sets the codebooks' sizes. `codec.rs` then stores the
+result without loss: the endpoint codebook in whichever of two orders codes smaller (by brightness, or with
+colors that neighbor each other in the image next to each other), and the prediction symbols picked by the
+Huffman codes' real lengths.
+
+In memory (`EncodedTexture`, `bench`) an ETC1S block takes 16 bytes, a color and an alpha ETC1 block; `ktx2.rs` packs
+those to BasisLZ and back. Sizes reported for it are BasisLZ's.
 
 **BC4/BC5** (`bc4/batch.rs`): eight blocks per SIMD batch, one per lane, read straight from the surface (eight
 blocks of a block row are four 32-texel loads per row and a 4×4 transpose; no intermediate blocks), written as
@@ -375,12 +397,16 @@ first. Supercompressed files use scheme 2 (Zstandard, one frame per level) and a
 (`bytesPlane0 = 0`); raw files align levels to the block size. The DFD is byte-identical to the one the
 `ktx2` crate generates for the same vkFormat (tested).
 
+Basis Universal textures have vkFormat 0: only the DFD's color model (UASTC, ETC1S) names them. ETC1S files use
+scheme 1 (BasisLZ), whose codebooks and Huffman tables are the file's global data and whose levels have no
+uncompressed length.
+
 ## How correctness is checked
 
 | Test | What it proves |
 | --- | --- |
 | `tests/cross_decode.rs` | Every block we encode (all formats; efforts 0, 1 and 2, and effort 1 with entropy reduction, so both BC7 encoders) decodes identically in the independent `texture2ddecoder` crate; our BC7 decoder (including the mode-6 fast path) matches it on 16,000 random blocks across all 8 modes; the ETC2 RGB, RGB A1 and RGBA8 decoders match it on 40,000 random blocks covering all five modes (A1 with its transparent texels as black, per the spec), and the EAC decoders match a separate transcription of the spec (`texture2ddecoder`'s EAC R11 departs from it); ASTC surfaces at all 14 footprints from the CLI path (efforts 0, 2 and 5, partial edge blocks) decode within 1 of `texture2ddecoder` (its 8-bit rounding differs from the spec's); entropy-reduced mode-6 blocks use only the 64 allowed levels, the right p-bits, and keep opaque blocks at alpha 255 |
-| `tests/ktx2_container.rs` | Files round-trip through our reader; the `ktx2` crate parses header, levels, DFD and writer string; DFD equals the crate's generator; mips are smallest-first and aligned |
+| `tests/ktx2_container.rs` | Files round-trip through our reader; the `ktx2` crate parses header, levels, DFD and writer string; DFD equals the crate's generator; mips are smallest-first and aligned; damaged ETC1S files give errors or other pictures, never panics |
 | `tests/alpha.rs` | Alpha as transparency on a foliage cutout: at least 20% smaller, visible texels no worse, no hidden colour in the mips |
 | `tests/quality.rs` | PSNR floors per format; effort 3 never worse than effort 0; RDO never grows real Zstd size, λ = 0 is a no-op, and the per-block error cap holds |
 | unit tests | PCA/LS math, sRGB round-trip, mip chain sizes, BC7 pack/unpack round-trip for every mode, projected vs exhaustive index search, SIMD backends bit-identical, SIMD partition fits vs the scalar line fit (single block and 8-block batch), LZ model behavior, BD-rate math (incl. a non-monotonic sweep) and the check's gates |

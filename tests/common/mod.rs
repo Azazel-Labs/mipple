@@ -78,6 +78,15 @@ pub fn reference_decode(format: Format, raw: &[u8]) -> [[u8; 4]; 16] {
         | Format::Astc12x12 => {
             panic!("{format} blocks are not 4x4 texels: use reference_decode_astc")
         }
+        // Both halves are ETC1 blocks; alpha is the second's green.
+        Format::Etc1s => {
+            let (c, a) = (
+                reference_decode(Format::Etc2Rgb, &raw[..8]),
+                reference_decode(Format::Etc2Rgb, &raw[8..16]),
+            );
+            return std::array::from_fn(|i| [c[i][0], c[i][1], c[i][2], a[i][1]]);
+        }
+        Format::Uastc => panic!("no independent UASTC decoder here: decode its ASTC transcode"),
     }
     // texture2ddecoder packs pixels as little-endian BGRA.
     buf.map(|p| {

@@ -138,7 +138,7 @@ impl Gpu {
             Format::Bc6hSf16 => false,
             Format::Etc2Rgb | Format::Etc2Rgba | Format::Etc2RgbA1 | Format::EacR11 | Format::EacRg11 => false,
             Format::EacR11Snorm | Format::EacRg11Snorm => false,
-            crate::format::astc!() => false,
+            crate::format::astc!() | Format::Uastc | Format::Etc1s => false,
         }
     }
 
@@ -213,7 +213,7 @@ impl Gpu {
                 Format::Bc3 | Format::Bc6h | Format::Bc6hSf16 => None,
                 Format::Etc2Rgb | Format::Etc2Rgba | Format::Etc2RgbA1 | Format::EacR11 | Format::EacRg11 => None,
                 Format::EacR11Snorm | Format::EacRg11Snorm => None,
-                crate::format::astc!() => None,
+                crate::format::astc!() | Format::Uastc | Format::Etc1s => None,
             }
         }
         #[cfg(not(feature = "gpu"))]

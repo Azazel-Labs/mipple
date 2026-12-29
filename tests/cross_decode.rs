@@ -31,15 +31,19 @@ fn channels(format: Format) -> &'static [usize] {
         | Format::Astc10x8
         | Format::Astc10x10
         | Format::Astc12x10
-        | Format::Astc12x12 => &[0, 1, 2, 3],
+        | Format::Astc12x12
+        | Format::Uastc
+        | Format::Etc1s => &[0, 1, 2, 3],
     }
 }
 
 #[test]
 fn encoded_blocks_match_reference_decoder() {
     for (name, img) in corpus(64) {
-        // ASTC blocks are not 4x4: `astc_blocks_match_reference_decoder` covers them.
-        for format in Format::ALL.into_iter().filter(|&f| !f.is_bc6h() && !f.is_astc()) {
+        // ASTC blocks are not 4x4: `astc_blocks_match_reference_decoder` covers them. UASTC has no
+        // decoder here: `uastc_transcodes_match_reference_decoder` checks its transcodes.
+        let skip = |f: Format| f.is_bc6h() || f.is_astc() || f == Format::Uastc;
+        for format in Format::ALL.into_iter().filter(|&f| !skip(f)) {
             for (effort, reduce_entropy) in [(0u8, false), (1, false), (5, false), (6, false), (5, true)] {
                 let opts = BlockOpts {
                     effort,
@@ -111,6 +115,39 @@ fn astc_blocks_match_reference_decoder() {
             "{format}: {off_by_one} of {} channels off by one",
             texels * 4
         );
+    }
+}
+
+/// UASTC blocks transcoded to ASTC and BC7 decode in `texture2ddecoder` to what our UASTC decoder
+/// (within its ASTC rounding) and our BC7 decoder make of them.
+#[test]
+fn uastc_transcodes_match_reference_decoder() {
+    use mipple::uastc;
+    for (name, img) in corpus(64) {
+        for effort in [0u8, 3, 5, 7] {
+            let (_, blocks) = encode_base(&img, Format::Uastc, effort);
+            let mut ours = [[0u8; 4]; 16];
+            for (bi, raw) in blocks.iter().enumerate() {
+                uastc::decode(raw, &mut ours);
+                let astc = uastc::to_astc(raw).unwrap();
+                let theirs = common::reference_decode_astc(&astc, 4, 4);
+                for (i, (o, t)) in ours.iter().zip(&theirs).enumerate() {
+                    for c in 0..4 {
+                        assert!(
+                            o[c].abs_diff(t[c]) <= 1,
+                            "{name} e{effort} block {bi} texel {i} ch {c}: ours {o:?} ref {t:?} raw {raw:02x?}"
+                        );
+                    }
+                }
+                let bc = uastc::to_bc7(raw).unwrap();
+                bc7::decode(&bc, &mut ours);
+                assert_eq!(
+                    ours,
+                    reference_decode(Format::Bc7, &bc),
+                    "{name} e{effort} block {bi}: BC7"
+                );
+            }
+        }
     }
 }
 

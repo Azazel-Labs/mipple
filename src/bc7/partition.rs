@@ -207,10 +207,9 @@ fn residuals8<V: SimdF32, const D: usize>(p: &Prep, codes: [u32; LANES], ns: u8)
 }
 
 #[inline(always)]
-fn residuals_all<V: SimdF32, const D: usize>(px: &Block, ns: u8, count: u8, out: &mut Fits) {
+fn residuals_all<V: SimdF32, const D: usize>(px: &Block, ns: u8, table: &[u32], out: &mut Fits) {
     let p = prep(px, D);
-    let table = if ns == 2 { &PART2 } else { &PART3 };
-    for base in (0..count as usize).step_by(LANES) {
+    for base in (0..table.len()).step_by(LANES) {
         let codes: [u32; LANES] = std::array::from_fn(|l| table[base + l]);
         let (r, l) = residuals8::<V, D>(&p, codes, ns);
         out.residual[base..base + LANES].copy_from_slice(&r);
@@ -220,25 +219,25 @@ fn residuals_all<V: SimdF32, const D: usize>(px: &Block, ns: u8, count: u8, out:
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
-fn residuals_avx2(px: &Block, ns: u8, dims: usize, count: u8, out: &mut Fits) {
+fn residuals_avx2(px: &Block, ns: u8, dims: usize, table: &[u32], out: &mut Fits) {
     use crate::simd::avx2::F;
     if dims == 4 {
-        residuals_all::<F, 4>(px, ns, count, out);
+        residuals_all::<F, 4>(px, ns, table, out);
     } else {
-        residuals_all::<F, 3>(px, ns, count, out);
+        residuals_all::<F, 3>(px, ns, table, out);
     }
 }
 
-fn residuals_generic(px: &Block, ns: u8, dims: usize, count: u8, out: &mut Fits) {
+fn residuals_generic(px: &Block, ns: u8, dims: usize, table: &[u32], out: &mut Fits) {
     if dims == 4 {
-        residuals_all::<f32x8, 4>(px, ns, count, out);
+        residuals_all::<f32x8, 4>(px, ns, table, out);
     } else {
-        residuals_all::<f32x8, 3>(px, ns, count, out);
+        residuals_all::<f32x8, 3>(px, ns, table, out);
     }
 }
 
 /// Line fits of every partition of one kind.
-pub(super) struct Fits {
+pub(crate) struct Fits {
     /// Σ over subsets of the squared distances to the subset's best-fit line: a lower bound on
     /// any encoding's error.
     pub residual: [f32; 64],
@@ -251,7 +250,14 @@ pub(super) struct Fits {
 /// Line fits of the first `count` (a multiple of 8, at most 64) partitions with `ns` subsets
 /// (2 or 3), over `dims` channels (3 = RGB, 4 = RGBA).
 pub(super) fn residuals(px: &Block, ns: u8, dims: usize, count: u8) -> Fits {
-    debug_assert!((count as usize).is_multiple_of(LANES) && count <= 64 && (ns == 2 || ns == 3));
+    let table = if ns == 2 { &PART2 } else { &PART3 };
+    residuals_of(px, ns, dims, &table[..count as usize])
+}
+
+/// [`residuals`] of any partitions: a multiple of 8, at most 64, each given as [`PART2`] (a bit per
+/// texel) or [`PART3`] (two bits per texel) store theirs.
+pub(crate) fn residuals_of(px: &Block, ns: u8, dims: usize, table: &[u32]) -> Fits {
+    debug_assert!(table.len().is_multiple_of(LANES) && table.len() <= 64 && (ns == 2 || ns == 3));
     let mut out = Fits {
         residual: [f32::INFINITY; 64],
         lambda: [f32::INFINITY; 64],
@@ -259,8 +265,8 @@ pub(super) fn residuals(px: &Block, ns: u8, dims: usize, count: u8) -> Fits {
     match crate::simd::level() {
         #[cfg(target_arch = "x86_64")]
         // SAFETY: `level()` returns Avx2 only when the CPU reports AVX2 and FMA.
-        Level::Avx2 => unsafe { residuals_avx2(px, ns, dims, count, &mut out) },
-        _ => residuals_generic(px, ns, dims, count, &mut out),
+        Level::Avx2 => unsafe { residuals_avx2(px, ns, dims, table, &mut out) },
+        _ => residuals_generic(px, ns, dims, table, &mut out),
     }
     out
 }
