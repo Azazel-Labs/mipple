@@ -13,27 +13,10 @@ fn channels(format: Format) -> &'static [usize] {
         Format::Bc4 => &[0],
         Format::Bc5 => &[0, 1],
         Format::Bc6h | Format::Bc6hSf16 => &[],
-        Format::Bc3 | Format::Bc7 => &[0, 1, 2, 3],
         Format::Etc2Rgb => &[0, 1, 2],
-        Format::Etc2Rgba | Format::Etc2RgbA1 => &[0, 1, 2, 3],
         Format::EacR11 | Format::EacR11Snorm => &[0],
         Format::EacRg11 | Format::EacRg11Snorm => &[0, 1],
-        Format::Astc4x4
-        | Format::Astc5x4
-        | Format::Astc5x5
-        | Format::Astc6x5
-        | Format::Astc6x6
-        | Format::Astc8x5
-        | Format::Astc8x6
-        | Format::Astc8x8
-        | Format::Astc10x5
-        | Format::Astc10x6
-        | Format::Astc10x8
-        | Format::Astc10x10
-        | Format::Astc12x10
-        | Format::Astc12x12
-        | Format::Uastc
-        | Format::Etc1s => &[0, 1, 2, 3],
+        _ => &[0, 1, 2, 3],
     }
 }
 
@@ -43,7 +26,7 @@ fn encoded_blocks_match_reference_decoder() {
         // ASTC blocks are not 4x4: `astc_blocks_match_reference_decoder` covers them. UASTC has no
         // decoder here: `uastc_transcodes_match_reference_decoder` checks its transcodes.
         let skip = |f: Format| f.is_bc6h() || f.is_astc() || f == Format::Uastc;
-        for format in Format::ALL.into_iter().filter(|&f| !skip(f)) {
+        for format in Format::ALL.iter().copied().filter(|&f| !skip(f)) {
             for (effort, reduce_entropy) in [(0u8, false), (1, false), (5, false), (6, false), (5, true)] {
                 let opts = BlockOpts {
                     effort,
@@ -79,14 +62,14 @@ fn encoded_blocks_match_reference_decoder() {
 /// mostly exact.
 #[test]
 fn astc_blocks_match_reference_decoder() {
-    for format in Format::ALL.into_iter().filter(|f| f.is_astc()) {
+    for format in Format::ALL.iter().copied().filter(|f| f.is_astc()) {
         let (bw, bh) = format.block_dims();
         let (mut texels, mut off_by_one) = (0usize, 0usize);
         for (name, img) in corpus(52) {
             for effort in [0u8, 2, 5] {
                 let mut opts = EncodeOptions::new(format);
                 opts.effort = effort;
-                opts.srgb = false;
+                opts.srgb = Some(false);
                 opts.mips = false;
                 let (tex, _) = pipeline::encode(&img, &opts);
                 let data = &tex.levels[0].data;

@@ -16,9 +16,9 @@
 use anyhow::{Context, Result, ensure};
 use mipple::format::{DEFAULT_EFFORT, MAX_EFFORT};
 use mipple::gpu::Gpu;
-use mipple::ktx2::{self, PrepMode};
+use mipple::ktx2;
 use mipple::metrics::normal_from_rg;
-use mipple::pipeline::{self, EncodeOptions};
+use mipple::pipeline::{self, EncodeOptions, Role};
 use mipple::{EntropyMode, Format, RdoParams, Surface, bench};
 use std::borrow::Cow;
 use std::cell::Cell;
@@ -122,8 +122,6 @@ pub struct Settings {
     pub lambda: f32,
     /// `--smooth-scale`: distortion multiplier for flat blocks.
     pub smooth_scale: f32,
-    /// `--smooth-std`: channel deviation at which a block gets half the extra weight.
-    pub smooth_std: f32,
     /// `--max-rms-ratio`: RDO candidates may have at most this multiple of the base RMS error...
     pub max_rms_ratio: f32,
     /// `--min-rms`: ... or this RMS error per channel.
@@ -132,7 +130,7 @@ pub struct Settings {
     pub zstd: i32,
     /// Full mip chain (`--no-mips` when false).
     pub mips: bool,
-    /// `--normal`: tangent-space normal map (linear, renormalized mips, Z rebuilt for display).
+    /// `--role normal`: tangent-space normal map (linear, renormalized mips, Z rebuilt for display).
     pub normal: bool,
     /// Base-encode on the GPU when the browser has WebGPU and a kernel covers the settings. The
     /// output is the same either way.
@@ -161,7 +159,7 @@ impl Settings {
             c += &format!(" --entropy {}", entropy_name(self.entropy));
         }
         if self.normal {
-            c += " --normal";
+            c += " --role normal";
         }
         if !self.mips {
             c += " --no-mips";
@@ -171,7 +169,6 @@ impl Settings {
         }
         for (flag, v, default) in [
             ("--smooth-scale", self.smooth_scale, d.smooth_scale),
-            ("--smooth-std", self.smooth_std, d.smooth_std),
             ("--max-rms-ratio", self.max_rms_ratio, d.max_rms_ratio),
             ("--min-rms", self.min_rms, d.min_rms),
         ] {
@@ -187,13 +184,13 @@ fn entropy_name(e: EntropyMode) -> &'static str {
     match e {
         EntropyMode::Off => "off",
         EntropyMode::On => "on",
-        EntropyMode::Auto => "auto",
+        _ => "auto",
     }
 }
 
 impl Settings {
     fn parse(format: &str, entropy: &str) -> Result<Self> {
-        let format: Format = format.parse().map_err(anyhow::Error::msg)?;
+        let format: Format = format.parse()?;
         let entropy = [EntropyMode::Off, EntropyMode::On, EntropyMode::Auto]
             .into_iter()
             .find(|&e| entropy_name(e).eq_ignore_ascii_case(entropy))
@@ -210,7 +207,6 @@ impl Settings {
                 0.0
             },
             smooth_scale: d.smooth_scale,
-            smooth_std: d.smooth_std,
             max_rms_ratio: d.max_rms_ratio,
             min_rms: d.min_rms,
             zstd: DEFAULT_ZSTD,
@@ -225,18 +221,13 @@ impl Settings {
         let mut o = EncodeOptions::new(self.format);
         o.effort = self.effort.min(MAX_EFFORT);
         o.entropy = self.entropy;
-        o.normal_map = self.normal;
-        o.srgb = !self.normal && self.format.default_srgb();
+        o.role = if self.normal { Role::Normal } else { Role::Albedo };
         o.mips = self.mips;
-        o.rdo = RdoParams {
-            lambda: self.lambda.max(0.0),
-            smooth_scale: self.smooth_scale,
-            smooth_std: self.smooth_std,
-            max_rms_ratio: self.max_rms_ratio,
-            min_rms: self.min_rms,
-            verify_zstd_level: (self.zstd > 0).then_some(self.zstd),
-            ..RdoParams::default()
-        };
+        o.rdo = RdoParams::with_lambda(self.lambda.max(0.0));
+        o.rdo.smooth_scale = self.smooth_scale;
+        o.rdo.max_rms_ratio = self.max_rms_ratio;
+        o.rdo.min_rms = self.min_rms;
+        o.rdo.verify_zstd_level = (self.zstd > 0).then_some(self.zstd);
         o
     }
 
@@ -454,8 +445,9 @@ async fn run(surface: &Surface, s: &Settings, gpu: Option<&'static Gpu>) -> Resu
     let (tex, mut report) = pipeline::encode_prepared(&levels, &opts, name.as_deref(), bases.unwrap_or_default());
     report.base_secs += gpu_secs;
     drop(levels);
-    let zstd = (s.zstd > 0).then_some(s.zstd);
-    let ktx2 = ktx2::write(&tex, zstd, Some(&s.sc_params(&opts)), PrepMode::Off)?;
+    let mut file = ktx2::WriteOptions::zstd((s.zstd > 0).then_some(s.zstd));
+    file.params = Some(s.sc_params(&opts));
+    let ktx2 = ktx2::write(&tex, &file)?;
     let header = ktx2::read_header(&ktx2)?;
     // The codebooks of ETC1S lie outside its levels; the other formats have nothing there.
     let stored = header.levels[0].1 + header.global.1;
@@ -505,24 +497,8 @@ fn view(format: Format, s: &Surface, normal: bool, xy: bool) -> Vec<u8> {
             Format::Bc5 | Format::EacRg11 | Format::EacRg11Snorm if normal => with_z(r, g),
             _ if xy => with_z(r, g),
             Format::Bc5 | Format::EacRg11 | Format::EacRg11Snorm => [r, g, 0, 255],
-            Format::Bc3 | Format::Bc7 | Format::Etc2Rgba | Format::Etc2RgbA1 | Format::Uastc | Format::Etc1s => {
-                [r, g, b, a]
-            }
-            Format::Astc4x4
-            | Format::Astc5x4
-            | Format::Astc5x5
-            | Format::Astc6x5
-            | Format::Astc6x6
-            | Format::Astc8x5
-            | Format::Astc8x6
-            | Format::Astc8x8
-            | Format::Astc10x5
-            | Format::Astc10x6
-            | Format::Astc10x8
-            | Format::Astc10x10
-            | Format::Astc12x10
-            | Format::Astc12x12 => [r, g, b, a],
             Format::Bc6h | Format::Bc6hSf16 => [r, g, b, 255],
+            _ => [r, g, b, a],
         });
     }
     out

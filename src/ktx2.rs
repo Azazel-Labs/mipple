@@ -13,10 +13,14 @@
 // Header fields are untrusted: sizes and offsets go through checked conversions and arithmetic.
 #![warn(clippy::cast_possible_truncation, clippy::cast_possible_wrap, clippy::cast_sign_loss)]
 
+use crate::error::{Context, Result, bail, ensure};
 use crate::format::Format;
-use crate::pipeline::{EncodedTexture, Level};
-use anyhow::{Context, Result, bail, ensure};
+use crate::pipeline::{EncodedTexture, Level, NormalLayout};
 use std::io::Read;
+
+/// The `KTXswizzle` of a normal map stored as [`NormalLayout::Xy`]: X and Y to red and green, blue 0 and alpha 1. A
+/// shader reading the stored channels takes X from green and Y from alpha (`.ga`), as for astcenc's `-normal`.
+const NORMAL_SWIZZLE: &str = "ga01";
 
 pub const IDENTIFIER: [u8; 12] = [0xAB, 0x4B, 0x54, 0x58, 0x20, 0x32, 0x30, 0xBB, 0x0D, 0x0A, 0x1A, 0x0A];
 pub const SCHEME_NONE: u32 = 0;
@@ -58,6 +62,7 @@ fn color_model(format: Format) -> u8 {
 
 /// What a Basis Universal texture's channels hold, which loaders pick a GPU format by and only
 /// these formats' descriptors record.
+#[doc(hidden)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum BasisChannels {
     /// Opaque color.
@@ -71,6 +76,7 @@ pub enum BasisChannels {
 
 /// Builds the Data Format Descriptor (including the leading dfdTotalSize field). Only UASTC and
 /// ETC1S heed `channels`.
+#[doc(hidden)]
 pub fn build_dfd(format: Format, srgb: bool, channels: BasisChannels, supercompressed: bool) -> Vec<u8> {
     // (bitOffset, bitLength - 1, channelType)
     let samples: &[(u16, u8, u8)] = match format {
@@ -186,14 +192,16 @@ fn round_up(v: usize, a: usize) -> usize {
     v.div_ceil(a) * a
 }
 
-/// Whether [`write()`] applies the [`crate::prep`] transform.
+/// Whether [`write()`] rearranges the blocks' bits before Zstd, without loss, which makes a file encoded without RDO
+/// 4-8% smaller. Experimental: this is not part of KTX2, so only mipple reads such files.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
 #[cfg_attr(feature = "cli", derive(clap::ValueEnum))]
 pub enum PrepMode {
     /// Standard KTX2: raw blocks under Zstd.
     #[default]
     Off,
-    /// Every level field-split before Zstd (needs mipple's reader or an equivalent inverse).
+    /// Every level rearranged.
     On,
     /// Per level, only when the split makes it smaller.
     Auto,
@@ -201,22 +209,49 @@ pub enum PrepMode {
 
 /// Key/value entry listing the levels stored with the [`crate::prep`] transform under Zstd: one
 /// `0`/`1` per level, level 0 first. Not part of the KTX2 standard: other readers will not undo it.
+#[doc(hidden)]
 pub const PREP_KEY: &str = "mipple.prep";
 
-/// Serializes a texture. `zstd_level = None` stores raw blocks; `Some(level)` applies Zstd per mip.
-/// With Zstd, `prep` applies the lossless [`crate::prep`] field split before compressing (`Auto`:
-/// per level, only when it makes the level smaller).
+/// How [`write()`] stores a texture: `WriteOptions::default()`, with what should be different set on it.
 ///
-/// ETC1S is always stored as BasisLZ, which neither setting affects. That fails for a texture with
-/// more different endpoints or selectors than [`crate::etc1s::codec::MAX_CODES`], which
-/// [`crate::etc1s::encode`] never makes.
-pub fn write(
-    tex: &EncodedTexture,
-    zstd_level: Option<i32>,
-    writer_params: Option<&str>,
-    prep: PrepMode,
-) -> Result<Vec<u8>> {
-    ensure!(!tex.levels.is_empty(), "texture has no levels");
+/// ETC1S has a compression of its own (BasisLZ), so only [`WriteOptions::params`] matters to it.
+#[derive(Clone, Debug)]
+#[non_exhaustive]
+pub struct WriteOptions {
+    /// Compresses each level with Zstd at this level, 19 by default. `None` stores the blocks as they are.
+    pub zstd_level: Option<i32>,
+    /// How the texture was encoded, for the file's `KTXwriterScParams` entry.
+    pub params: Option<String>,
+    /// Experimental: makes files that only mipple reads.
+    pub prep: PrepMode,
+}
+
+impl Default for WriteOptions {
+    fn default() -> Self {
+        Self::zstd(Some(19))
+    }
+}
+
+impl WriteOptions {
+    /// The default options with this [`WriteOptions::zstd_level`].
+    pub fn zstd(level: Option<i32>) -> Self {
+        Self {
+            zstd_level: level,
+            params: None,
+            prep: PrepMode::Off,
+        }
+    }
+}
+
+/// Serializes a texture with its levels.
+///
+/// # Errors
+///
+/// When `tex` has no levels, or is ETC1S that mipple did not make, with more different endpoints or selectors than a
+/// file can hold.
+pub fn write(tex: &EncodedTexture, opts: &WriteOptions) -> Result<Vec<u8>> {
+    let WriteOptions { zstd_level, prep, .. } = *opts;
+    ensure!(!tex.levels.is_empty(), Invalid, "texture has no levels");
     let mut lz = if tex.format == Format::Etc1s {
         Some(pack_basis_lz(tex)?)
     } else {
@@ -239,12 +274,12 @@ pub fn write(
                 .map(|lz| std::mem::take(&mut lz.levels[li]))
                 .unwrap_or_default()),
             Some(z) => {
-                let plain = zstd::bulk::compress(&l.data, z).context("zstd compression failed")?;
+                let plain = zstd::bulk::compress(&l.data, z).context("Zstd compression failed")?;
                 if prep == PrepMode::Off {
                     return Ok(plain);
                 }
                 let t = zstd::bulk::compress(&crate::prep::forward(tex.format, &l.data), z)
-                    .context("zstd compression failed")?;
+                    .context("Zstd compression failed")?;
                 if prep == PrepMode::On || t.len() < plain.len() {
                     prepped[li] = true;
                     Ok(t)
@@ -274,13 +309,11 @@ pub fn write(
     let dfd = build_dfd(tex.format, tex.srgb, channels, supercompressed);
     let mut kvd = Vec::new();
     // Keys must be sorted by their byte values.
-    if let Some(s) = &tex.swizzle
-        && !rrrg
-    {
-        push_kv(&mut kvd, "KTXswizzle", s);
+    if tex.is_xy() && !rrrg {
+        push_kv(&mut kvd, "KTXswizzle", NORMAL_SWIZZLE);
     }
     push_kv(&mut kvd, "KTXwriter", &format!("mipple v{}", env!("CARGO_PKG_VERSION")));
-    if let Some(p) = writer_params {
+    if let Some(p) = &opts.params {
         push_kv(&mut kvd, "KTXwriterScParams", p);
     }
     if prepped.iter().any(|&p| p) {
@@ -369,7 +402,12 @@ fn pack_basis_lz(tex: &EncodedTexture) -> Result<BasisLz> {
         })
         .collect();
     for (li, (nx, ny, data)) in levels.iter().enumerate() {
-        ensure!(data.len() == nx * ny * 16, "level {li} has {} bytes", data.len());
+        ensure!(
+            data.len() == nx * ny * 16,
+            Invalid,
+            "level {li} has {} bytes",
+            data.len()
+        );
     }
     let (mut planes, alpha) = crate::etc1s::planes(&levels, tex.is_xy()).context("a block is not ETC1S")?;
     let has_alpha = alpha.is_some();
@@ -420,20 +458,21 @@ fn part(data: &[u8], off: u64, len: u64) -> Option<&[u8]> {
 fn read_basis_lz(bytes: &[u8], h: &Header) -> Result<Vec<Level>> {
     ensure!(
         h.layers <= 1 && h.faces == 1,
+        Unsupported,
         "ETC1S arrays and cube maps are not supported"
     );
     let global = part(bytes, h.global.0, h.global.1).context("truncated BasisLZ global data")?;
     // The level index, larger per level than the images here, fits the file.
     let n = h.levels.len();
     let images = SGD_HEADER_LEN + SGD_IMAGE_LEN * n;
-    ensure!(global.len() >= images, "truncated BasisLZ global data");
+    ensure!(global.len() >= images, Invalid, "truncated BasisLZ global data");
     let u32_at = |o: usize| u64::from(u32::from_le_bytes(global[o..o + 4].try_into().unwrap()));
     let count = |o: usize| usize::from(u16::from_le_bytes([global[o], global[o + 1]]));
     let mut at = images as u64;
     let mut next = |len: u64| {
         let p = part(global, at, len).context("truncated BasisLZ global data")?;
         at += len;
-        anyhow::Ok(p.to_vec())
+        Result::Ok(p.to_vec())
     };
     let mut p = crate::etc1s::codec::Packed {
         endpoint_count: count(0),
@@ -451,11 +490,12 @@ fn read_basis_lz(bytes: &[u8], h: &Header) -> Result<Vec<Level>> {
         let (nx, ny) = (nx as usize, ny as usize);
         ensure!(
             nx.checked_mul(ny).is_some_and(|b| b <= MAX_LZ_BLOCKS),
+            Unsupported,
             "level {li}: {width}x{height} is too large"
         );
         dims.push((nx, ny));
         let d = SGD_HEADER_LEN + SGD_IMAGE_LEN * li;
-        ensure!(u32_at(d) & 2 == 0, "ETC1S video is not supported");
+        ensure!(u32_at(d) & 2 == 0, Unsupported, "ETC1S video is not supported");
         let slice = |o: usize| {
             part(bytes, off, len)
                 .and_then(|level| part(level, u32_at(d + o), u32_at(d + o + 4)))
@@ -467,7 +507,11 @@ fn read_basis_lz(bytes: &[u8], h: &Header) -> Result<Vec<Level>> {
             alphas.push(slice(12)?);
         }
     }
-    ensure!(alphas.is_empty() || alphas.len() == n, "some levels have no alpha");
+    ensure!(
+        alphas.is_empty() || alphas.len() == n,
+        Invalid,
+        "some levels have no alpha"
+    );
     if !alphas.is_empty() {
         dims.extend_from_within(..);
         p.slices.append(&mut alphas);
@@ -488,8 +532,9 @@ fn read_basis_lz(bytes: &[u8], h: &Header) -> Result<Vec<Level>> {
         .collect())
 }
 
-/// Header fields, for `mipple info`.
+/// What a file says about itself ([`read_header`]).
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub struct Header {
     pub vk_format: u32,
     pub width: u32,
@@ -524,7 +569,7 @@ impl Header {
         }
     }
 
-    /// Whether this is a Basis Universal texture with [`BasisChannels::Rrrg`].
+    /// Whether this is a Basis Universal texture that keeps two separate channels, such as a normal map's X and Y.
     pub fn is_rrrg(&self) -> bool {
         match self.format() {
             Some((Format::Uastc, _)) => self.channel == UASTC_RRRG,
@@ -546,13 +591,18 @@ impl Header {
 pub fn read_header(bytes: &[u8]) -> Result<Header> {
     ensure!(
         bytes.len() >= HEADER_LEN && bytes[..12] == IDENTIFIER,
+        Invalid,
         "not a KTX2 file"
     );
     let u32_at = |o: usize| u32::from_le_bytes(bytes[o..o + 4].try_into().unwrap());
     let u64_at = |o: usize| u64::from_le_bytes(bytes[o..o + 8].try_into().unwrap());
     let level_count = u32_at(40);
     let n = level_count.max(1) as usize;
-    ensure!(bytes.len() >= HEADER_LEN + LEVEL_ENTRY_LEN * n, "truncated level index");
+    ensure!(
+        bytes.len() >= HEADER_LEN + LEVEL_ENTRY_LEN * n,
+        Invalid,
+        "truncated level index"
+    );
     let levels = (0..n)
         .map(|li| {
             let at = HEADER_LEN + LEVEL_ENTRY_LEN * li;
@@ -620,18 +670,24 @@ pub fn read_header(bytes: &[u8]) -> Result<Header> {
 /// Reads a KTX2 file written by mipple (or any other 2D KTX2 of a [`Format`]).
 pub fn read(bytes: &[u8]) -> Result<EncodedTexture> {
     let h = read_header(bytes)?;
-    let (format, srgb) = h.format().with_context(|| {
-        format!(
+    let Some((format, srgb)) = h.format() else {
+        bail!(
+            Unsupported,
             "unsupported vkFormat {} (data format model {})",
-            h.vk_format, h.color_model
-        )
-    })?;
+            h.vk_format,
+            h.color_model
+        );
+    };
     let known = match format {
         Format::Etc1s => h.scheme == SCHEME_BASISLZ,
         _ => h.scheme == SCHEME_NONE || h.scheme == SCHEME_ZSTD,
     };
     if !known {
-        bail!("unsupported supercompression scheme {} for {format}", h.scheme);
+        bail!(
+            Unsupported,
+            "unsupported supercompression scheme {} for {format}",
+            h.scheme
+        );
     }
     let prep: Vec<bool> = h
         .key_values
@@ -639,12 +695,8 @@ pub fn read(bytes: &[u8]) -> Result<EncodedTexture> {
         .find(|(k, _)| k == PREP_KEY)
         .map(|(_, v)| v.chars().map(|c| c == '1').collect())
         .unwrap_or_default();
-    let swizzle = h
-        .key_values
-        .iter()
-        .find(|(k, _)| k == "KTXswizzle")
-        .map(|(_, v)| v.clone())
-        .or_else(|| h.is_rrrg().then(|| crate::pipeline::NORMAL_SWIZZLE.to_owned()));
+    let swizzled = |(k, v): &(String, String)| k == "KTXswizzle" && v == NORMAL_SWIZZLE;
+    let normal_layout = (h.is_rrrg() || h.key_values.iter().any(swizzled)).then_some(NormalLayout::Xy);
     if format == Format::Etc1s {
         return Ok(EncodedTexture {
             format,
@@ -652,7 +704,7 @@ pub fn read(bytes: &[u8]) -> Result<EncodedTexture> {
             width: h.width,
             height: h.height,
             levels: read_basis_lz(bytes, &h)?,
-            swizzle,
+            normal_layout,
         });
     }
     let mut levels = Vec::with_capacity(h.levels.len());
@@ -678,7 +730,8 @@ pub fn read(bytes: &[u8]) -> Result<EncodedTexture> {
             let mut out = Vec::new();
             zstd::stream::read::Decoder::with_buffer(raw)
                 .and_then(|d| d.take(cap as u64 + 1).read_to_end(&mut out))
-                .with_context(|| format!("level {li}: zstd"))?;
+                .ok()
+                .with_context(|| format!("level {li}: malformed Zstd data"))?;
             out
         } else {
             raw.to_vec()
@@ -689,6 +742,7 @@ pub fn read(bytes: &[u8]) -> Result<EncodedTexture> {
         }
         ensure!(
             data.len() == expected,
+            Invalid,
             "level {li}: {} bytes, expected {expected}",
             data.len()
         );
@@ -700,6 +754,6 @@ pub fn read(bytes: &[u8]) -> Result<EncodedTexture> {
         width: h.width,
         height: h.height,
         levels,
-        swizzle,
+        normal_layout,
     })
 }

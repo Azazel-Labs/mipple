@@ -14,20 +14,21 @@ use std::time::Instant;
 #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
 use web_time::Instant;
 
-/// Encoder settings.
+/// Encoder settings: [`EncodeOptions::new`], with what should be different set on it.
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub struct EncodeOptions {
     pub format: Format,
     /// 0..=[`crate::format::MAX_EFFORT`], higher is slower and better.
     pub effort: u8,
-    /// Data is sRGB-encoded color (affects mip filtering, the KTX2 vkFormat/DFD and, for ASTC,
-    /// which decode mode the blocks are encoded for).
-    pub srgb: bool,
-    /// Input is a tangent-space normal map (renormalized mips).
-    pub normal_map: bool,
+    /// What the texture holds.
+    pub role: Role,
+    /// Whether the data is sRGB-encoded color, where [`EncodeOptions::role`] gets that wrong (`None`: what it says).
+    /// This affects mip filtering, what the file says and, for ASTC, which decode mode the blocks are encoded for.
+    pub srgb: Option<bool>,
     /// What ASTC, UASTC and ETC1S store of a normal map. The other formats have no choice.
     pub normal_layout: NormalLayout,
-    /// Entropy-reduced base encoding (BC7); see [`BlockOpts::reduce_entropy`].
+    /// Whether BC7 starts from blocks that compress well rather than from the closest ones.
     pub entropy: EntropyMode,
     /// Generate a full mip chain.
     pub mips: bool,
@@ -49,10 +50,11 @@ pub struct EncodeOptions {
     pub gpu: GpuMode,
 }
 
-/// What a texture holds ([`EncodeOptions::with_role`]): sets how its values are read and how
+/// What a texture holds ([`EncodeOptions::role`]): sets how its values are read and how
 /// errors are weighed.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[cfg_attr(feature = "cli", derive(clap::ValueEnum))]
+#[non_exhaustive]
 pub enum Role {
     /// Colour: sRGB for formats that store colour ([`Format::default_srgb`]), alpha as
     /// transparency where the format keeps it.
@@ -60,7 +62,7 @@ pub enum Role {
     Albedo,
     /// A tangent-space normal map: linear, renormalized mips, Z reconstructed from X and Y for
     /// BC5 and EAC RG11, whose RDO weighs each block's error by how far it moves the unit normal
-    /// ([`RdoParams::normal_map`]).
+    /// ([`RdoParams::normal_weight`]).
     Normal,
     /// Linear data channels (roughness, AO, height, packed masks): no sRGB, alpha as data.
     Mask,
@@ -69,8 +71,9 @@ pub enum Role {
 /// What a normal map keeps in a format with four channels ([`EncodeOptions::normal_layout`]).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[cfg_attr(feature = "cli", derive(clap::ValueEnum))]
+#[non_exhaustive]
 pub enum NormalLayout {
-    /// X in red, green and blue and Y in alpha, for a shader that works out Z ([`NORMAL_SWIZZLE`]):
+    /// X in red, green and blue and Y in alpha, for a shader that works out Z (`.ga` holds X and Y):
     /// the two channels do not share endpoints, so this is much closer to the source. It is what a
     /// Basis Universal transcoder turns into BC5 and EAC RG11.
     #[default]
@@ -83,6 +86,7 @@ pub enum NormalLayout {
 /// Where base encoding runs ([`EncodeOptions::gpu`]). Every GPU encoder writes the same blocks as
 /// the CPU encoder, so this only changes speed.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum GpuMode {
     /// The GPU for formats whose GPU encoder is faster than the CPU's, else the CPU.
     #[default]
@@ -98,8 +102,8 @@ impl EncodeOptions {
         Self {
             format,
             effort: crate::format::DEFAULT_EFFORT,
-            srgb: format.default_srgb(),
-            normal_map: false,
+            role: Role::default(),
+            srgb: None,
             normal_layout: NormalLayout::default(),
             entropy: EntropyMode::default(),
             mips: true,
@@ -110,20 +114,29 @@ impl EncodeOptions {
         }
     }
 
-    /// These options for a texture holding `role`: sets [`Self::srgb`] and [`Self::normal_map`].
-    pub fn with_role(mut self, role: Role) -> Self {
-        self.normal_map = role == Role::Normal;
-        self.srgb = role == Role::Albedo && self.format.default_srgb();
-        self
+    /// These options for a texture holding `role`.
+    pub fn with_role(self, role: Role) -> Self {
+        Self { role, ..self }
+    }
+
+    /// Whether the data is sRGB-encoded color: [`Self::srgb`], or what [`Self::role`] and the format say.
+    pub fn is_srgb(&self) -> bool {
+        self.srgb
+            .unwrap_or(self.role == Role::Albedo && self.format.default_srgb())
+    }
+
+    fn normal_map(&self) -> bool {
+        self.role == Role::Normal
     }
 
     /// The per-block settings these options imply.
+    #[doc(hidden)]
     pub fn block_opts(&self) -> BlockOpts {
         BlockOpts {
             effort: self.effort,
             reduce_entropy: self.entropy.resolve(self.rdo.lambda),
-            srgb: self.srgb && self.format.supports_srgb(),
-            luma_alpha: self.normal_map
+            srgb: self.is_srgb() && self.format.supports_srgb(),
+            luma_alpha: self.normal_map()
                 && self.normal_layout == NormalLayout::Xy
                 && (self.format.is_astc() || self.format.is_basis()),
         }
@@ -131,27 +144,30 @@ impl EncodeOptions {
 
     /// The per-block settings of the base encoding, on the CPU or the GPU: [`Self::block_opts`]
     /// with BC4/BC5's effort floor under RDO ([`base_block_opts`]).
+    #[doc(hidden)]
     pub fn base_opts(&self) -> BlockOpts {
         base_block_opts(self.format, self.block_opts(), rdo_params(self).enabled())
     }
 
     /// Whether alpha is treated as transparency ([`Self::alpha`]): only for formats that keep
     /// alpha (BC3, BC7, ETC2 RGBA8, ASTC, UASTC, ETC1S) and never for normal maps.
+    #[doc(hidden)]
     pub fn alpha_transparency(&self) -> bool {
         (matches!(
             self.format,
             Format::Bc3 | Format::Bc7 | Format::Etc2Rgba | Format::Etc2RgbA1
         ) || self.format.is_basis()
             || self.format.is_astc())
-            && !self.normal_map
+            && !self.normal_map()
             && match self.alpha {
-                AlphaMode::Auto => self.srgb,
+                AlphaMode::Auto => self.is_srgb(),
                 AlphaMode::Transparency => true,
                 AlphaMode::Data => false,
             }
     }
 
     /// How mips treat alpha.
+    #[doc(hidden)]
     pub fn mip_alpha(&self) -> MipAlpha {
         MipAlpha {
             transparency: self.alpha_transparency(),
@@ -159,10 +175,11 @@ impl EncodeOptions {
         }
     }
 
+    #[doc(hidden)]
     pub fn mip_filter(&self) -> MipFilter {
-        if self.normal_map {
+        if self.normal_map() {
             MipFilter::Normal
-        } else if self.srgb {
+        } else if self.is_srgb() {
             MipFilter::Srgb
         } else {
             MipFilter::Linear
@@ -180,34 +197,47 @@ pub struct Level {
 
 /// A fully encoded texture, ready to be written to KTX2.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct EncodedTexture {
     pub format: Format,
     pub srgb: bool,
     pub width: u32,
     pub height: u32,
     pub levels: Vec<Level>,
-    /// How a sampler should map the stored channels to RGBA, as KTX2's `KTXswizzle` spells it
-    /// (`None`: as stored). [`NORMAL_SWIZZLE`] for a normal map stored as [`NormalLayout::Xy`];
-    /// for UASTC and ETC1S, KTX2 records that in the data format descriptor instead.
-    pub swizzle: Option<String>,
+    /// [`NormalLayout::Xy`] for a normal map stored so in ASTC, UASTC or ETC1S, which KTX2 files record. `None` for
+    /// everything else, which is stored as it is.
+    pub normal_layout: Option<NormalLayout>,
 }
 
 impl EncodedTexture {
+    /// A texture of blocks encoded elsewhere: its mip levels, the largest first.
+    ///
+    /// # Panics
+    ///
+    /// Without a level.
+    pub fn new(format: Format, srgb: bool, levels: Vec<Level>) -> Self {
+        let (width, height) = (levels[0].width, levels[0].height);
+        Self {
+            format,
+            srgb,
+            width,
+            height,
+            levels,
+            normal_layout: None,
+        }
+    }
+
     /// Whether this is a normal map stored as [`NormalLayout::Xy`].
     pub fn is_xy(&self) -> bool {
-        self.swizzle.as_deref() == Some(NORMAL_SWIZZLE)
+        self.normal_layout == Some(NormalLayout::Xy)
     }
 }
-
-/// The `KTXswizzle` of a normal map stored as `rrrg` ([`NormalLayout::Xy`]): X and Y to red and
-/// green, blue 0 and alpha 1. A shader reading the stored channels takes X from green and Y from
-/// alpha (`.ga`), as for astcenc's `-normal`.
-pub const NORMAL_SWIZZLE: &str = "ga01";
 
 /// A normal map as [`NormalLayout::Xy`] stores it, `rrrg`: X (red) in red, green and blue, Y (green)
 /// in alpha. The encoders write these gray blocks as luminance and alpha, whose endpoints spend
 /// nothing on a blue channel, and a dual-plane block (ASTC, UASTC) or a second plane of blocks
 /// (ETC1S) gives X and Y separate weights, as BC5 does. [`decode_blocks`] undoes it.
+#[doc(hidden)]
 pub fn swizzle_normals(s: &Surface) -> Surface {
     Surface {
         pixels: s.pixels.iter().map(|p| [p[0], p[0], p[0], p[1]]).collect(),
@@ -218,6 +248,7 @@ pub fn swizzle_normals(s: &Surface) -> Surface {
 
 /// Timing and RDO statistics for one encode.
 #[derive(Clone, Debug, Default)]
+#[non_exhaustive]
 pub struct EncodeReport {
     /// The GPU adapter that base-encoded the levels, or `None` for the CPU.
     pub gpu: Option<String>,
@@ -232,6 +263,7 @@ pub struct EncodeReport {
 ///
 /// For ASTC, whose blocks do not pair with 4x4 source blocks: use [`encode`] (or
 /// [`crate::astc::encode::encode_surface`]) instead.
+#[doc(hidden)]
 pub fn encode_base(surface: &Surface, format: Format, opts: impl Into<BlockOpts>) -> (Vec<Block>, Vec<[u8; 16]>) {
     assert!(
         !format.is_astc(),
@@ -250,11 +282,13 @@ pub fn encode_base(surface: &Surface, format: Format, opts: impl Into<BlockOpts>
 
 /// Effort floor for RDO's base encodings: BC7's plain search ([`rdo_bases`]) and BC4/BC5
 /// ([`base_block_opts`]).
+#[doc(hidden)]
 pub const RDO_BASE_EFFORT: u8 = 8;
 
 /// `bo` for a BC4/BC5 base that RDO starts from: effort [`RDO_BASE_EFFORT`] or more (endpoint
 /// window radius 4 instead of 1 at the default effort). RDO keeps most of the accuracy it adds,
 /// and the base costs little next to RDO.
+#[doc(hidden)]
 pub fn base_block_opts(format: Format, bo: BlockOpts, rdo: bool) -> BlockOpts {
     match format {
         Format::Bc4 | Format::Bc5 if rdo => BlockOpts {
@@ -272,6 +306,7 @@ pub fn base_block_opts(format: Format, bo: BlockOpts, rdo: bool) -> BlockOpts {
 /// # Panics
 ///
 /// When `rdo` is set for ASTC, whose RDO pass starts from its plain encode.
+#[doc(hidden)]
 pub fn rdo_bases(
     surface: &Surface,
     src: &[Block],
@@ -408,6 +443,7 @@ fn encode_src_blocks(src: &[Block], format: Format, opts: BlockOpts) -> Vec<[u8;
 }
 
 /// Concatenates the meaningful bytes of each block.
+#[doc(hidden)]
 pub fn flatten(format: Format, blocks: &[[u8; 16]]) -> Vec<u8> {
     let n = format.block_bytes();
     let mut out = Vec::with_capacity(blocks.len() * n);
@@ -419,8 +455,7 @@ pub fn flatten(format: Format, blocks: &[[u8; 16]]) -> Vec<u8> {
 
 /// The surfaces [`encode`] base-encodes, top level first: the mip chain (or the surface alone).
 /// With alpha as transparency, the top level's hidden colour is bled (the mips bleed their own)
-/// and each level's colour beyond the visible texels' ring is freed. [`encode_prepared`] encodes
-/// them.
+/// and each level's colour beyond the visible texels' ring is freed.
 pub fn prepare<'a>(surface: &'a Surface, opts: &EncodeOptions) -> Vec<Cow<'a, Surface>> {
     let transparency = opts.alpha_transparency() && surface.has_alpha();
     let top = if transparency {
@@ -462,8 +497,14 @@ fn rdo_params(opts: &EncodeOptions) -> RdoParams {
             opts.rdo.lambda
         },
         // A normal map stored as X, Y and Z is a picture like any other.
-        normal_map: opts.normal_map
+        normal_map: opts.normal_map()
             && (opts.block_opts().luma_alpha || !(opts.format.is_astc() || opts.format.is_basis())),
+        // The luma of data channels means nothing.
+        luma_weight: if opts.role == Role::Mask {
+            opts.rdo.luma_weight.or(Some(0.0))
+        } else {
+            opts.rdo.luma_weight
+        },
         ..opts.rdo
     }
 }
@@ -471,6 +512,7 @@ fn rdo_params(opts: &EncodeOptions) -> RdoParams {
 /// Whether a GPU kernel can make the base blocks for `opts`: the format has one at this effort,
 /// and the encode is not BC7 RDO, which starts from a higher-effort base and alternate bases that
 /// only the CPU makes. Other formats' RDO starts from the GPU's base.
+#[doc(hidden)]
 pub fn gpu_eligible(opts: &EncodeOptions) -> bool {
     let bc7_rdo = opts.format == Format::Bc7 && rdo_params(opts).enabled();
     !bc7_rdo && crate::gpu::Gpu::has_kernel(opts.format, opts.base_opts())
@@ -525,6 +567,7 @@ fn gpu_bases(levels: &[Cow<Surface>], opts: &EncodeOptions) -> (Option<String>, 
 /// on the CPU). This is the browser's way in: it cannot wait for the GPU inside [`encode`]. `gpu`
 /// names the adapter for the report. The bases are ignored unless [`gpu_eligible`] holds, and the
 /// result is the same as [`encode`]'s, since every GPU kernel writes the CPU's blocks.
+#[doc(hidden)]
 pub fn encode_prepared(
     levels: &[Cow<Surface>],
     opts: &EncodeOptions,
@@ -701,11 +744,11 @@ fn encode_with<B: FnMut(usize, &Surface) -> Option<Vec<u8>>>(
             let (width, height) = levels_in.first().map_or((0, 0), |l| (l.width, l.height));
             let tex = EncodedTexture {
                 format: opts.format,
-                srgb: opts.srgb && opts.format.supports_srgb(),
+                srgb: opts.is_srgb() && opts.format.supports_srgb(),
                 width,
                 height,
                 levels,
-                swizzle: opts.block_opts().luma_alpha.then(|| NORMAL_SWIZZLE.to_owned()),
+                normal_layout: opts.block_opts().luma_alpha.then_some(NormalLayout::Xy),
             };
             (tex, report)
         })
@@ -769,7 +812,7 @@ pub fn encode_hdr(surface: &crate::hdr::HdrSurface, opts: &EncodeOptions) -> (En
         width: surface.width,
         height: surface.height,
         levels,
-        swizzle: None,
+        normal_layout: None,
     };
     (tex, report)
 }
@@ -786,6 +829,7 @@ pub fn decode_level_hdr(tex: &EncodedTexture, level: usize) -> crate::hdr::HdrSu
 /// back as X in red (read from green, as a shader would), Y in green (from alpha), Z reconstructed
 /// in blue and alpha 255. `srgb` is the decode mode, which only ASTC's decode depends on (other formats ignore
 /// it).
+#[doc(hidden)]
 pub fn decode_blocks(format: Format, data: &[u8], width: u32, height: u32, srgb: bool, normal_map: bool) -> Surface {
     let unswizzle = |p: &mut [u8; 4]| {
         let (x, y) = (p[1], p[3]);
@@ -837,13 +881,14 @@ mod tests {
     #[test]
     fn roles_set_colour_space_and_normal_weighting() {
         let albedo = EncodeOptions::new(Format::Bc7).with_role(Role::Albedo);
-        assert!(albedo.srgb && !albedo.normal_map);
+        assert!(albedo.is_srgb() && !rdo_params(&albedo).normal_map);
         let normal = EncodeOptions::new(Format::Bc7).with_role(Role::Normal);
-        assert!(!normal.srgb && normal.normal_map && rdo_params(&normal).normal_map);
+        assert!(!normal.is_srgb() && rdo_params(&normal).normal_map);
         let mask = EncodeOptions::new(Format::Bc7).with_role(Role::Mask);
-        assert!(!mask.srgb && !mask.normal_map);
+        assert!(!mask.is_srgb() && !rdo_params(&mask).normal_map);
+        assert_eq!(rdo_params(&mask).luma_weight_for(Format::Bc7), 0.0);
         // Formats without an sRGB variant stay linear as albedo.
-        assert!(!EncodeOptions::new(Format::Bc5).with_role(Role::Albedo).srgb);
+        assert!(!EncodeOptions::new(Format::Bc5).with_role(Role::Albedo).is_srgb());
     }
 
     /// A normal map in UASTC or ETC1S is stored `rrrg` too, which the descriptor says and
@@ -858,7 +903,7 @@ mod tests {
             assert!(tex.is_xy());
             let raw = decode_level(&tex, 0, false);
             assert!(raw.pixels.iter().all(|p| p[0] == p[1] && p[1] == p[2]), "{format}");
-            let ktx = crate::ktx2::write(&tex, Some(3), None, crate::ktx2::PrepMode::Off).unwrap();
+            let ktx = crate::ktx2::write(&tex, &crate::ktx2::WriteOptions::zstd(Some(3))).unwrap();
             let keys = crate::ktx2::read_header(&ktx).unwrap().key_values;
             assert!(keys.iter().all(|(k, _)| k != "KTXswizzle"));
             let back = crate::ktx2::read(&ktx).unwrap();
@@ -867,7 +912,7 @@ mod tests {
 
             opts.normal_layout = NormalLayout::Xyz;
             let (tex, _) = encode(&src, &opts);
-            let ktx = crate::ktx2::write(&tex, Some(3), None, crate::ktx2::PrepMode::Off).unwrap();
+            let ktx = crate::ktx2::write(&tex, &crate::ktx2::WriteOptions::zstd(Some(3))).unwrap();
             let back = crate::ktx2::read(&ktx).unwrap();
             assert!(back == tex && !back.is_xy(), "{format}");
             let xyz = crate::metrics::normal_lit_psnr(&src, &decode_level(&back, 0, true));
@@ -885,17 +930,17 @@ mod tests {
         let src = crate::synth::normal_rocks(64);
         let opts = EncodeOptions::new(Format::Astc6x6).with_role(Role::Normal);
         let (tex, _) = encode(&src, &opts);
-        assert_eq!(tex.swizzle.as_deref(), Some(NORMAL_SWIZZLE));
+        assert!(tex.is_xy());
         let raw = crate::astc::decode_rgba(&tex.levels[0].data, 64, 64, 6, 6, false);
         assert!(raw.pixels.iter().all(|p| p[0] == p[1] && p[1] == p[2]));
-        let ktx = crate::ktx2::write(&tex, Some(3), None, crate::ktx2::PrepMode::Off).unwrap();
+        let ktx = crate::ktx2::write(&tex, &crate::ktx2::WriteOptions::zstd(Some(3))).unwrap();
         let back = crate::ktx2::read(&ktx).unwrap();
-        assert_eq!(back.swizzle.as_deref(), Some(NORMAL_SWIZZLE));
+        assert!(back.is_xy());
         let dec = decode_level(&back, 0, true);
         let lit = crate::metrics::normal_lit_psnr(&src, &dec);
         assert!(lit > 30.0, "lit PSNR {lit}");
-        // Colour textures keep their layout and no swizzle.
-        assert_eq!(encode(&src, &EncodeOptions::new(Format::Astc6x6)).0.swizzle, None);
+        // Colour textures keep their layout.
+        assert_eq!(encode(&src, &EncodeOptions::new(Format::Astc6x6)).0.normal_layout, None);
     }
 
     /// Textures encoded together, and on any number of threads, come out as each encoded alone: the

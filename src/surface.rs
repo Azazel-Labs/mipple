@@ -1,12 +1,13 @@
 //! In-memory RGBA8 images and 4x4 block access.
 
-use anyhow::{Context, Result};
+use crate::error::{Context, Result};
 use std::path::Path;
 
 /// One RGBA8 texel.
 pub type Rgba = [u8; 4];
 
 /// A 4x4 block of texels in row-major order (texel `i` is at x = i % 4, y = i / 4).
+#[doc(hidden)]
 pub type Block = [Rgba; 16];
 
 /// A simple RGBA8 image.
@@ -67,19 +68,23 @@ impl Surface {
         self.pixels[(y * w + x) as usize] = v;
     }
 
+    #[doc(hidden)]
     pub fn blocks_x(&self) -> u32 {
         self.width.div_ceil(4)
     }
 
+    #[doc(hidden)]
     pub fn blocks_y(&self) -> u32 {
         self.height.div_ceil(4)
     }
 
+    #[doc(hidden)]
     pub fn block_count(&self) -> usize {
         self.blocks_x() as usize * self.blocks_y() as usize
     }
 
     /// Reads block (bx, by), replicating edge texels when the image is not a multiple of 4.
+    #[doc(hidden)]
     pub fn read_block(&self, bx: u32, by: u32) -> Block {
         let mut b = [[0u8; 4]; 16];
         let (x0, y0) = (bx * 4, by * 4);
@@ -100,6 +105,7 @@ impl Surface {
     }
 
     /// Channel `c` of block (bx, by), replicating edge texels like [`Self::read_block`].
+    #[doc(hidden)]
     #[inline]
     pub fn read_block_channel(&self, bx: u32, by: u32, c: usize) -> [u8; 16] {
         let mut v = [0u8; 16];
@@ -121,6 +127,7 @@ impl Surface {
     }
 
     /// All blocks in raster order.
+    #[doc(hidden)]
     pub fn blocks(&self) -> Vec<Block> {
         let bw = self.blocks_x();
         (0..self.block_count() as u32)
@@ -129,6 +136,7 @@ impl Surface {
     }
 
     /// Writes block (bx, by), dropping texels outside the image.
+    #[doc(hidden)]
     pub fn write_block(&mut self, bx: u32, by: u32, b: &Block) {
         for (i, t) in b.iter().enumerate() {
             let x = bx * 4 + (i as u32 & 3);
@@ -146,6 +154,7 @@ impl Surface {
 }
 
 /// Weighted squared error between two blocks. `w` weights R, G, B, A.
+#[doc(hidden)]
 #[inline]
 pub fn block_sse(a: &Block, b: &Block, w: &[u32; 4]) -> u64 {
     #[cfg(target_arch = "x86_64")]
@@ -198,6 +207,7 @@ fn block_sse_scalar(a: &Block, b: &Block, w: &[u32; 4]) -> u64 {
 }
 
 /// Weighted squared error between two texels.
+#[doc(hidden)]
 #[inline]
 pub fn texel_sse(a: &Rgba, b: &Rgba, w: &[u32; 4]) -> u32 {
     let mut e = 0u32;

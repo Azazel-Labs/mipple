@@ -1,17 +1,13 @@
 //! Alpha as transparency on a foliage cutout with busy colour left under its mask: smaller files,
 //! visible texels as good as with alpha as data, and no hidden colour in the mips.
 
-use mipple::alpha::AlphaMode;
-use mipple::format::Format;
 use mipple::pipeline::{self, EncodeOptions};
-use mipple::surface::Surface;
+use mipple::{AlphaMode, Format, Surface};
 
 /// Zstd-19 size of every level, and the RGB PSNR of the top level's visible texels.
 fn encode(src: &Surface, alpha: AlphaMode) -> (usize, f64, pipeline::EncodedTexture) {
-    let opts = EncodeOptions {
-        alpha,
-        ..EncodeOptions::new(Format::Bc7)
-    };
+    let mut opts = EncodeOptions::new(Format::Bc7);
+    opts.alpha = alpha;
     let (tex, _) = pipeline::encode(src, &opts);
     let raw: Vec<u8> = tex.levels.iter().flat_map(|l| l.data.iter().copied()).collect();
     let size = zstd::bulk::compress(&raw, 19).unwrap().len();

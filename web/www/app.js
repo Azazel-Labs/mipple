@@ -38,7 +38,6 @@ const DEFAULTS = {
   mips: false,
   normal: false,
   smoothScale: 4,
-  smoothStd: 12,
   maxRmsRatio: 10,
   minRms: 3,
   zstd: 19,
@@ -447,7 +446,6 @@ const RANGES = [
   ["lambda", "lambda", (v) => nearestLambda(v), (i) => LAMBDAS[i], (v) => (v === 0 ? "0 · off" : `${v}`)],
   ["effort", "effort", (v) => v, (i) => i, (v) => `${v}`],
   ["smooth-scale", "smoothScale", (v) => v, (i) => i, (v) => `${v}×`],
-  ["smooth-std", "smoothStd", (v) => v, (i) => i, (v) => `${v}`],
   ["max-rms-ratio", "maxRmsRatio", (v) => v, (i) => i, (v) => `${v}×`],
   ["min-rms", "minRms", (v) => v, (i) => i, (v) => `${v}`],
 ];
@@ -653,7 +651,6 @@ const HASH_KEYS = {
   m: "mips",
   n: "normal",
   ss: "smoothScale",
-  sm: "smoothStd",
   rr: "maxRmsRatio",
   mr: "minRms",
   z: "zstd",

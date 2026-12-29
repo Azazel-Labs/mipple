@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """ASTC LDR benchmark: mipple vs Arm's astcenc and Intel ISPC Texture Compressor at 4x4, 6x6 and 8x8.
 
-Every encoder writes a `.astc` file; `mipple score --astc-linear` grades them all the same way: RGB PSNR,
+Every encoder writes a `.astc` file; `mipple score --linear` grades them all the same way: RGB PSNR,
 luma SSIM, and Zstd-19 and Deflate-9 size. ISPC encodes for linear decoding and astcenc runs with `-cl`, so
 mipple runs with `--linear` too (an sRGB encode would be graded against a different decoder).
 
@@ -54,7 +54,7 @@ def main():
     ap.add_argument("--footprints", default="4x4,6x6,8x8")
     ap.add_argument("--efforts", default="0,2",
                     help='comma-separated efforts (or semicolon-separated, so extra args can hold commas), '
-                         'each optionally "EFFORT:EXTRA ARGS" (e.g. "0:-l 2 --max-back 1"); '
+                         'each optionally "EFFORT:EXTRA ARGS" (e.g. "0:-l 2 --light"); '
                          'a bare effort gets mipple\'s default light RDO pass, "0:-l 0" turns RDO off')
     ap.add_argument("--runs", type=int, default=3, help="best of N timings per image")
     ap.add_argument("--threads", type=int, default=1)
@@ -80,7 +80,7 @@ def main():
     env = dict(os.environ, RAYON_NUM_THREADS=str(a.threads))
 
     def score(src, enc):
-        r = run([str(a.mipple), "score", str(src), str(enc), "--csv", "--astc-linear"], env).strip().split(",")
+        r = run([str(a.mipple), "score", str(src), str(enc), "--csv", "--linear"], env).strip().split(",")
         return float(r[5]), float(r[6]), int(r[9]), int(r[10]), int(r[3]) * int(r[4])
 
     print("| footprint / encoder | PSNR dB | SSIM | Zstd-19 bpt | Deflate-9 bpt | time s |")
@@ -103,7 +103,7 @@ def main():
             if exe is None or not exe.exists():
                 continue
             for spec in a.efforts.split(";" if ";" in a.efforts else ","):
-                # "EFFORT" or "EFFORT:EXTRA ARGS" (e.g. "0:-l 2 --max-back 1"); timed as base plus RDO.
+                # "EFFORT" or "EFFORT:EXTRA ARGS" (e.g. "0:-l 2 --light"); timed as base plus RDO.
                 e, _, extra = spec.partition(":")
                 name = f"{fp} {label} effort {e}" + (f" {extra}" if extra else "")
                 encoders.append((name,

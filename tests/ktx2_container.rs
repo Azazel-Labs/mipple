@@ -3,6 +3,7 @@
 
 mod common;
 
+use mipple::ktx2::WriteOptions;
 use mipple::pipeline::{self, EncodeOptions};
 use mipple::{Format, ktx2, synth};
 
@@ -10,17 +11,17 @@ fn encode(format: Format, srgb: bool) -> mipple::EncodedTexture {
     let img = synth::bricks(72); // not a power of two, not a multiple of 16
     let mut opts = EncodeOptions::new(format);
     opts.effort = 0;
-    opts.srgb = srgb;
+    opts.srgb = Some(srgb);
     pipeline::encode(&img, &opts).0
 }
 
 #[test]
 fn roundtrip_raw_and_zstd() {
-    for format in Format::ALL {
+    for &format in Format::ALL {
         let tex = encode(format, format.default_srgb());
         assert_eq!(tex.levels.len(), 7); // 72, 36, 18, 9, 4, 2, 1
         for zstd in [None, Some(19)] {
-            let bytes = ktx2::write(&tex, zstd, None, ktx2::PrepMode::Off).unwrap();
+            let bytes = ktx2::write(&tex, &WriteOptions::zstd(zstd)).unwrap();
             let back = ktx2::read(&bytes).unwrap();
             assert_eq!(back, tex, "{format} zstd={zstd:?}");
         }
@@ -29,14 +30,16 @@ fn roundtrip_raw_and_zstd() {
 
 #[test]
 fn parses_with_ktx2_crate() {
-    for format in Format::ALL {
+    for &format in Format::ALL {
         for srgb in [false, true] {
             if srgb && !format.supports_srgb() {
                 continue;
             }
             let tex = encode(format, srgb);
             for zstd in [None, Some(3)] {
-                let bytes = ktx2::write(&tex, zstd, Some("--test"), ktx2::PrepMode::Off).unwrap();
+                let mut wo = WriteOptions::zstd(zstd);
+                wo.params = Some("--test".into());
+                let bytes = ktx2::write(&tex, &wo).unwrap();
                 let r = ::ktx2::Reader::new(&bytes[..]).expect("ktx2 crate rejected our file");
                 let h = r.header();
                 // Basis Universal has no Vulkan formats: the crate reads 0 as none.
@@ -90,7 +93,7 @@ fn parses_with_ktx2_crate() {
 #[test]
 fn dfd_matches_ktx2_crate_generator() {
     // That generator works from the Vulkan format, which Basis Universal lacks.
-    for format in Format::ALL.into_iter().filter(|&f| !f.is_basis()) {
+    for format in Format::ALL.iter().copied().filter(|&f| !f.is_basis()) {
         for srgb in [false, true] {
             if srgb && !format.supports_srgb() {
                 continue;
@@ -112,9 +115,9 @@ fn uastc_descriptor() {
         for srgb in [false, true] {
             let mut opts = EncodeOptions::new(Format::Uastc);
             opts.effort = 0;
-            opts.srgb = srgb;
+            opts.srgb = Some(srgb);
             let tex = pipeline::encode(&img, &opts).0;
-            let bytes = ktx2::write(&tex, Some(3), None, ktx2::PrepMode::Off).unwrap();
+            let bytes = ktx2::write(&tex, &WriteOptions::zstd(Some(3))).unwrap();
             let h = ktx2::read_header(&bytes).unwrap();
             assert_eq!((h.vk_format, h.format()), (0, Some((Format::Uastc, srgb))));
             // One sample of 128 bits: its length less one, then its channel.
@@ -132,9 +135,11 @@ fn etc1s_files() {
         for srgb in [false, true] {
             let mut opts = EncodeOptions::new(Format::Etc1s);
             opts.effort = 0;
-            opts.srgb = srgb;
+            opts.srgb = Some(srgb);
             let tex = pipeline::encode(&img, &opts).0;
-            let bytes = ktx2::write(&tex, Some(3), None, ktx2::PrepMode::On).unwrap();
+            let mut wo = WriteOptions::zstd(Some(3));
+            wo.prep = ktx2::PrepMode::On;
+            let bytes = ktx2::write(&tex, &wo).unwrap();
             assert_eq!(ktx2::read(&bytes).unwrap(), tex);
             let h = ktx2::read_header(&bytes).unwrap();
             assert_eq!((h.vk_format, h.scheme), (0, ktx2::SCHEME_BASISLZ));
@@ -155,7 +160,7 @@ fn etc1s_files() {
 #[test]
 fn mip_data_is_stored_smallest_first() {
     let tex = encode(Format::Bc7, true);
-    let bytes = ktx2::write(&tex, None, None, ktx2::PrepMode::Off).unwrap();
+    let bytes = ktx2::write(&tex, &WriteOptions::zstd(None)).unwrap();
     let h = ktx2::read_header(&bytes).unwrap();
     for w in h.levels.windows(2) {
         assert!(
@@ -174,10 +179,12 @@ fn mip_data_is_stored_smallest_first() {
 fn prep_roundtrips_through_ktx2() {
     let src = mipple::synth::bricks(64);
     // ETC1S comes compressed.
-    for format in Format::ALL.into_iter().filter(|&f| f != Format::Etc1s) {
+    for format in Format::ALL.iter().copied().filter(|&f| f != Format::Etc1s) {
         let (tex, _) = pipeline::encode(&src, &EncodeOptions::new(format));
         for prep in [ktx2::PrepMode::On, ktx2::PrepMode::Auto] {
-            let bytes = ktx2::write(&tex, Some(19), None, prep).unwrap();
+            let mut wo = WriteOptions::default();
+            wo.prep = prep;
+            let bytes = ktx2::write(&tex, &wo).unwrap();
             let back = ktx2::read(&bytes).unwrap();
             assert_eq!(back, tex, "{format:?} {prep:?}");
             let h = ktx2::read_header(&bytes).unwrap();
@@ -197,7 +204,7 @@ fn malformed_headers_are_errors() {
     let put32 = |b: &mut Vec<u8>, at: usize, v: u32| b[at..at + 4].copy_from_slice(&v.to_le_bytes());
     let put64 = |b: &mut Vec<u8>, at: usize, v: u64| b[at..at + 8].copy_from_slice(&v.to_le_bytes());
     for zstd in [None, Some(3)] {
-        let good = ktx2::write(&tex, zstd, None, ktx2::PrepMode::Off).unwrap();
+        let good = ktx2::write(&tex, &WriteOptions::zstd(zstd)).unwrap();
         let mut cases: Vec<(&str, Vec<u8>)> = Vec::new();
         // Level 0 offset near u64::MAX: offset + length wraps.
         let mut b = good.clone();
@@ -228,7 +235,7 @@ fn malformed_headers_are_errors() {
     }
     // A 1x1 texture claiming 40 levels (level indices past 31 must not shift a u32 by 32 or more),
     // each pointing at the same 16-byte block.
-    let good = ktx2::write(&tex, None, None, ktx2::PrepMode::Off).unwrap();
+    let good = ktx2::write(&tex, &WriteOptions::zstd(None)).unwrap();
     let n = 40;
     let data_at = 80 + 24 * n;
     let mut b = good[..80].to_vec();

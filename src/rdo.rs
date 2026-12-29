@@ -78,41 +78,51 @@ fn knot_interp(knots: &[(f32, f32)], x: f32) -> f32 {
         })
 }
 
-/// RDO tuning knobs.
+/// How RDO trades quality for size: `RdoParams::default()` or [`RdoParams::default_for`], with what should be
+/// different set on it. [`RdoParams::lambda`] is the setting that matters.
 #[derive(Clone, Copy, Debug)]
+#[non_exhaustive]
 pub struct RdoParams {
     /// Rate weight. 0 disables RDO. Typical range 0.25 – 8.
     pub lambda: f32,
     /// LZ lookback window in bytes for the rate model. `None` picks a per-format default
     /// ([`RdoParams::window_for`]).
+    #[doc(hidden)]
     pub window: Option<usize>,
     /// How many previous blocks to try copying from (capped by the window). `None` picks a
     /// per-format default ([`RdoParams::max_back_for`]).
+    #[doc(hidden)]
     pub max_back: Option<usize>,
     /// Partial-span candidates are only tried for the nearest this many previous blocks; farther
     /// ones get only whole-block and whole-field copies. `None` picks a per-format default
     /// ([`RdoParams::span_back_for`]).
+    #[doc(hidden)]
     pub span_back: Option<usize>,
     /// After the search, try replacing one field (endpoints or indices, per BC4 half for BC5)
     /// of the chosen block with that field of each of this many previous blocks. `None` picks a
     /// per-format default ([`RdoParams::refine_back_for`]); 0 disables it. For ASTC, how far back
     /// the reweight and refit candidates look instead (default 256).
+    #[doc(hidden)]
     pub refine_back: Option<usize>,
     /// Beyond `max_back`, try the endpoints of earlier blocks up to this far back (BC1/BC7: capped
     /// by the window), re-indexed: each distinct pair once, at its nearest position, and only when
     /// its error leaves it a chance (BC1: a cheap lower bound; BC4/BC5: the exact error, and only
     /// the lowest few). `None` picks a per-format default ([`RdoParams::far_back_for`]); 0
     /// disables it. BC1/BC4/BC5/BC7 only.
+    #[doc(hidden)]
     pub far_back: Option<usize>,
     /// Channel standard deviation at which a block gets half of `smooth_scale`'s extra weight
     /// (see [`smooth_factor`]).
+    #[doc(hidden)]
     pub smooth_std: f32,
-    /// Distortion multiplier applied to perfectly flat blocks (falling towards 1 as they get busier).
+    /// How much more an error counts in a perfectly flat block, which protects gradients. It falls towards 1 as blocks
+    /// get busier.
     pub smooth_scale: f32,
     /// When positive (and `row` is known), smoothness is measured over the four 8x8 windows
     /// (2x2 blocks) that contain the block, the windows SSIM is computed over, with this standard
     /// deviation at half weight, instead of over the block alone with `smooth_std` (see
     /// [`smooth_map`]). 0 uses the block alone.
+    #[doc(hidden)]
     pub smooth_window_std: f32,
     /// Weight γ of an extra luma error term (`None` picks the per-format default, see
     /// [`RdoParams::luma_weight_for`]; 0 disables it): a candidate's distortion gains γ·3 times
@@ -120,6 +130,7 @@ pub struct RdoParams {
     /// candidates with equal RGB error the one whose error lies along luma, which SSIM measures,
     /// costs more. Added only when a candidate could become the block's best or runner-up, so
     /// every lower bound on J stays valid.
+    #[doc(hidden)]
     pub luma_weight: Option<f32>,
     /// Reject candidates whose RMS error exceeds this multiple of the base encoding's.
     pub max_rms_ratio: f32,
@@ -131,40 +142,50 @@ pub struct RdoParams {
     /// of each chunk that cannot see the previous chunk is the same fraction for 8- and 16-byte
     /// formats. Kept independent of the thread count so output does not depend on the machine.
     /// `None` picks a per-format default ([`RdoParams::chunk_bytes_for`]).
+    #[doc(hidden)]
     pub chunk_bytes: Option<usize>,
     /// Hash-chain depth for the match finder.
+    #[doc(hidden)]
     pub chain_depth: usize,
     /// After optimizing a chunk, compress it with real Zstd at this level and revert the
     /// chunk to its base encoding if RDO did not make it smaller. `None` skips the check, and
     /// BC7 skips it for chunks the rate model says shrank to [`VERIFY_SKIP7`] or less, and the
     /// other formats for chunks Zstd level 1 shrinks to [`VERIFY_QUICK`] or less. ASTC checks only
     /// chunks level 1 says grew, at no more than level 15 (see `astc::encode::rdo`).
+    #[doc(hidden)]
     pub verify_zstd_level: Option<i32>,
     /// BC7: refit endpoints with the entropy-reduced quantization (set when the base encode
     /// used [`crate::format::BlockOpts::reduce_entropy`]).
+    #[doc(hidden)]
     pub reduce_entropy: bool,
     /// Localized search (BC4, BC5, BC7): beyond `max_back`, the format's learned ranker
     /// ([`crate::ranker`]) picks this many earlier blocks of the chunk for the full search. `None` picks a per-format default ([`RdoParams::local_k_for`]); 0 disables it.
+    #[doc(hidden)]
     pub local_k: Option<usize>,
     /// BC7 localized search: how many blocks back the ranker's prefilter scans. `None` picks
     /// 512 (`LOCAL7_REACH`).
+    #[doc(hidden)]
     pub local_reach: Option<usize>,
     /// BC7 localized search: blocks each prefilter key passes to the ranker. `None` picks 8
     /// (`LOCAL7_M`).
+    #[doc(hidden)]
     pub local_m: Option<usize>,
     /// Blocks per row of the surface (blocks are in raster order), or 0 when unknown. The
     /// localized search also tries the blocks around the one directly above.
+    #[doc(hidden)]
     pub row: usize,
     /// Deferred decision: when a block's runner-up scores within this fraction of its best, the
     /// next block is searched after each and the pair with the lower total kept. `None` picks a
     /// per-format default ([`RdoParams::defer_for`]); 0 disables it.
+    #[doc(hidden)]
     pub defer: Option<f32>,
     /// The source is a tangent-space normal map stored as X and Y with Z reconstructed (BC5,
     /// EAC RG11): each block's distortion is scaled by how far its XY errors move the unit
     /// normal, which is the error lit shading sees ([`normal_factor`]).
+    #[doc(hidden)]
     pub normal_map: bool,
-    /// Strength of the [`RdoParams::normal_map`] weighting: 1 is the first-order error of the
-    /// reconstructed normal, 0 plain XY error. The default 4 over-weights tilted blocks, which
+    /// For normal maps stored as X and Y, how strongly each block's error counts by how far it moves the unit normal: 1
+    /// is the first-order error of the reconstructed normal, 0 plain XY error. The default 4 over-weights tilted blocks, which
     /// lit PSNR on Poly Haven normal maps favors (BD-rate -1.2% vs 0, -0.3% vs 1).
     pub normal_weight: f32,
     /// ASTC: run the light pass's quick form, set by [`RdoParams::light_astc`] when it leaves
@@ -172,11 +193,13 @@ pub struct RdoParams {
     /// previous block: copied whole, its endpoints with this block's weights, and its weights with
     /// endpoints refitted to this block (see [`RdoParams::light_refit`]). Rates come from a proxy
     /// rather than the LZ model's parse (see `astc::encode::rdo`).
+    #[doc(hidden)]
     pub light: bool,
     /// Whether the light pass tries the previous block's weights with endpoints refitted to this
     /// block; [`RdoParams::light_astc`] leaves it off at effort 0 below 36 texels (4x4-6x5), where
     /// it was 4.5% of the encode time for 0.01-0.05% of the size (Kodak 24). At 6x6 and 8x5 it
     /// gains 0.08% and 1.2% (effort 0's λ is higher there), so it stays.
+    #[doc(hidden)]
     pub light_refit: bool,
 }
 
@@ -255,15 +278,15 @@ impl RdoParams {
     }
 
     /// Default settings for `format` at the default effort: RDO off, except for ASTC, which gets
-    /// a light pass that looks one block back (`max_back` and `refine_back` 1) at
-    /// [`RdoParams::astc_default_lambda`], and ETC1S, whose size λ sets
+    /// a light pass that looks one block back at [`RdoParams::astc_default_lambda`], and ETC1S, whose size λ sets
     /// ([`ETC1S_DEFAULT_LAMBDA`]).
     pub fn default_for(format: Format) -> Self {
         Self::default().light_astc(format, crate::format::DEFAULT_EFFORT)
     }
 
-    /// For ASTC formats, the default λ at `effort`, and `max_back` and `refine_back` 1 where
-    /// unset; for ETC1S its default λ. Other formats are returned unchanged.
+    /// For ASTC formats, the light pass (which only looks one block back, and is much faster) with its default λ at
+    /// `effort`; set [`RdoParams::lambda`] after it for another. For ETC1S its default λ. Other formats are returned
+    /// unchanged.
     pub fn light_astc(self, format: Format, effort: u8) -> Self {
         if format == Format::Etc1s {
             return Self {
@@ -304,6 +327,7 @@ impl RdoParams {
     /// search depth it allows (`max_back`, capped at window / block size) that counts. BC5 at
     /// 3 KiB could search 192 blocks deep (Kodak-24 BD-rate −2.8% vs 2 KiB for 1.36× the time);
     /// it searches 128 deep plus the localized search's picks instead.
+    #[doc(hidden)]
     pub fn window_for(&self, format: Format) -> usize {
         self.window.unwrap_or(match format {
             Format::Bc6h | Format::Bc6hSf16 | Format::Bc7 | Format::Uastc | Format::Etc1s | crate::format::astc!() => {
@@ -320,6 +344,7 @@ impl RdoParams {
     /// 192 deep without it, held-out Poly Haven 1k textures −0.4%, same time; BC4 held-out Poly
     /// Haven −0.71% vs 256 deep without it, same time), 32 for BC7 with it (as good as 64 on
     /// held-out Poly Haven textures), 256 otherwise.
+    #[doc(hidden)]
     pub fn max_back_for(&self, format: Format) -> usize {
         // BC7 8 rather than 32 (the localized search finds the rest): 16 was Kodak-24 BD-rate
         // -0.00%; 8 is about 5% faster for 0.1 point of the λ 40 equal-RMSE lead over Oodle.
@@ -333,6 +358,7 @@ impl RdoParams {
     /// Partial-span distance: 8 for BC1/BC4, off for BC5 and BC7, where spans almost never win
     /// (Kodak-24 BD-rate +0.00% and +0.02% without them, for 11% and 7% less time), and off for
     /// ETC2/EAC, which have no span candidates.
+    #[doc(hidden)]
     pub fn span_back_for(&self, format: Format) -> usize {
         self.span_back.unwrap_or(match format {
             Format::Bc1 | Format::Bc4 => 8,
@@ -342,6 +368,7 @@ impl RdoParams {
 
     /// Localized-search picks: by default 16 for BC5, 8 for BC7, 32 for BC4 (each with its own
     /// ranker), off for BC1.
+    #[doc(hidden)]
     pub fn local_k_for(&self, format: Format) -> usize {
         // BC7 8 rather than 16: Kodak-24 BD-rate -0.01%, 8% less time.
         self.local_k.unwrap_or(match format {
@@ -359,6 +386,7 @@ impl RdoParams {
     /// 2048), and 1024 blocks for BC4/BC5, past their windows (exact errors, only the
     /// [`FAR_TOP_K`] lowest LZ-costed, gated by [`FAR4_GATE`]; Kodak-24 BD-rate BC4 −0.20%, BC5
     /// −0.56% for 1.13× / 1.08× the time).
+    #[doc(hidden)]
     pub fn far_back_for(&self, format: Format) -> usize {
         self.far_back.unwrap_or(match format {
             Format::Bc1 | Format::Bc4 | Format::Bc5 | Format::Bc7 => 1024,
@@ -373,6 +401,7 @@ impl RdoParams {
     /// λ 0.5-2 for 0.04-0.16 dB), off for ETC2 RGB (Kodak-8: even, so not worth its time).
     /// BC7 refines 64 deep: 128 is 1.08-1.10× slower (cloud A/B, Kodak-24, λ 1 / 10) for 0.1-0.2
     /// points of the λ 20-40 leads over Oodle, 256 another 11-13% for 0.1-0.2 more.
+    #[doc(hidden)]
     pub fn refine_back_for(&self, format: Format) -> usize {
         self.refine_back.unwrap_or(match format {
             Format::Bc7 => 64,
@@ -388,6 +417,7 @@ impl RdoParams {
     /// Luma error weight (see [`RdoParams::luma_weight`]): by default [`BC7_LUMA_WEIGHT`] for
     /// BC7, 0 for other formats; always 0 for normal maps and formats that do not weigh all of R,
     /// G and B.
+    #[doc(hidden)]
     pub fn luma_weight_for(&self, format: Format) -> f32 {
         let w = format.error_weights();
         if self.normal_map || w[..3].contains(&0) {
@@ -399,6 +429,7 @@ impl RdoParams {
 
     /// Deferred-decision margin: by default 0.3 (a runner-up within 30% of the best), 0.15 for
     /// BC7 (0.3 is about 5% slower for 0.1 point of the λ 20-40 equal-RMSE lead over Oodle).
+    #[doc(hidden)]
     pub fn defer_for(&self, format: Format) -> f32 {
         self.defer.unwrap_or(if format == Format::Bc7 { 0.15 } else { 0.3 })
     }
@@ -409,6 +440,7 @@ impl RdoParams {
     /// long chunks are the critical path), 16 KiB for the others (1024 BC5
     /// or 2048 BC1/BC4 blocks, 24 or 12 chunks per Kodak image, about +0.03% BD-rate vs 64 KiB
     /// chunks at a 2 KiB window).
+    #[doc(hidden)]
     pub fn chunk_bytes_for(&self, format: Format) -> usize {
         self.chunk_bytes
             .unwrap_or(if matches!(format, Format::Bc7 | Format::Uastc) {
@@ -421,6 +453,7 @@ impl RdoParams {
 
 /// What the RDO pass did.
 #[derive(Clone, Copy, Debug, Default)]
+#[non_exhaustive]
 pub struct RdoStats {
     pub blocks: usize,
     pub changed: usize,
@@ -434,6 +467,7 @@ pub struct RdoStats {
 
 impl RdoStats {
     /// Sums two sets of statistics.
+    #[doc(hidden)]
     pub fn merge(a: RdoStats, b: RdoStats) -> RdoStats {
         RdoStats {
             blocks: a.blocks + b.blocks,
@@ -4231,7 +4265,7 @@ mod tests {
             assert!((l(f) - want).abs() < 1e-6, "{f}: {}", l(f));
             assert!((l0(f) - want0).abs() < 1e-6, "{f} effort 0: {}", l0(f));
         }
-        let mut astc: Vec<Format> = Format::ALL.into_iter().filter(|f| f.is_astc()).collect();
+        let mut astc: Vec<Format> = Format::ALL.iter().copied().filter(|f| f.is_astc()).collect();
         astc.sort_by_key(|f| {
             let (w, h) = f.block_dims();
             w * h

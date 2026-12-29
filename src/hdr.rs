@@ -6,9 +6,8 @@
 
 use std::path::Path;
 
-use anyhow::{Context, Result};
-
 use crate::bc6h::{HdrBlock, f32_to_bc6h, f32_to_uf16, half_to_f32};
+use crate::error::{Context, Result, ensure};
 use crate::source::{self, Values};
 
 /// A linear RGB float image, row-major. Negative and NaN values are stored as given; unsigned
@@ -89,24 +88,29 @@ impl HdrSurface {
         self.pixels[(y * self.width + x) as usize]
     }
 
+    #[doc(hidden)]
     pub fn blocks_x(&self) -> u32 {
         self.width.div_ceil(4)
     }
 
+    #[doc(hidden)]
     pub fn blocks_y(&self) -> u32 {
         self.height.div_ceil(4)
     }
 
+    #[doc(hidden)]
     pub fn block_count(&self) -> usize {
         self.blocks_x() as usize * self.blocks_y() as usize
     }
 
+    #[doc(hidden)]
     /// The 4x4 block at block coordinates (`bx`, `by`) as BC6H targets (unsigned half floats),
     /// replicating the last row and column past the edges.
     pub fn read_block(&self, bx: u32, by: u32) -> HdrBlock {
         self.read_block_as(bx, by, false)
     }
 
+    #[doc(hidden)]
     /// [`HdrSurface::read_block`] as signed half floats when `signed`
     /// ([`crate::bc6h::f32_to_sf16`]).
     pub fn read_block_as(&self, bx: u32, by: u32, signed: bool) -> HdrBlock {
@@ -119,6 +123,7 @@ impl HdrSurface {
         out
     }
 
+    #[doc(hidden)]
     /// Every texel as BC6H targets ([`f32_to_uf16`] of each channel), row-major. Uses F16C where
     /// the CPU has it (eight channels per instruction; the same values).
     pub fn to_uf16(&self) -> Vec<[u16; 3]> {
@@ -142,6 +147,7 @@ impl HdrSurface {
         out
     }
 
+    #[doc(hidden)]
     /// The image of decoded half-float blocks in raster order (each `block` covers 4x4 texels,
     /// cropped at the edges).
     pub fn from_blocks(width: u32, height: u32, blocks: impl IntoIterator<Item = HdrBlock>) -> Self {
@@ -230,7 +236,11 @@ impl HdrSurface {
 /// and height, then a scale whose sign gives the byte order (negative: little-endian), then rows
 /// of 32-bit floats from the bottom up.
 pub fn read_pfm(bytes: &[u8]) -> Result<HdrSurface> {
-    anyhow::ensure!(bytes.starts_with(b"PF") || bytes.starts_with(b"Pf"), "not a PFM file");
+    ensure!(
+        bytes.starts_with(b"PF") || bytes.starts_with(b"Pf"),
+        Invalid,
+        "not a PFM file"
+    );
     HdrSurface::from_source(source::read(bytes, "")?, true, false)
 }
 

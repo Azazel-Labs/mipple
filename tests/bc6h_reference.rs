@@ -95,18 +95,12 @@ fn random_blocks_repack_exactly() {
 
 /// A DDS of `blocks` with DXGI format `dxgi` (95 BC6H_UF16, 96 BC6H_SF16).
 fn dds(blocks: &[[u8; 16]], dxgi: u32) -> Vec<u8> {
-    let tex = mipple::EncodedTexture {
-        format: mipple::Format::Bc6h,
-        srgb: false,
+    let level = mipple::Level {
         width: 4 * PER_MODE as u32,
         height: 4 * MODE_VALUES.len() as u32,
-        levels: vec![mipple::Level {
-            width: 4 * PER_MODE as u32,
-            height: 4 * MODE_VALUES.len() as u32,
-            data: blocks.concat(),
-        }],
-        swizzle: None,
+        data: blocks.concat(),
     };
+    let tex = mipple::EncodedTexture::new(mipple::Format::Bc6h, false, vec![level]);
     let mut out = mipple::dds::write(&tex).unwrap();
     out[128..132].copy_from_slice(&dxgi.to_le_bytes());
     out

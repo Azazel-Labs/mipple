@@ -126,7 +126,7 @@ mipple check --update-baseline                        # accept the current outpu
 When a change is meant to move the numbers, run the check, read the table, and if the trade is the one you
 wanted, re-run with `--update-baseline` and commit the new CSV with the change. CI runs `mipple check` on Linux.
 
-Tell `encode` what the texture holds with `--role albedo|normal|mask` (default albedo). `normal` (or `--normal`)
+Tell `encode` what the texture holds with `--role albedo|normal|mask` (default albedo). `normal`
 is linear with renormalized mips, and for `-f bc5` / `eac-rg11` / ASTC / `uastc` / `etc1s` the RDO weighs each block by how far its
 X/Y error moves the rebuilt unit normal (−1.2% BD-rate on lit PSNR for BC5; `--normal-weight`, see
 [BENCHMARKS](docs/BENCHMARKS.md#normal-map-rdo---role-normal)). ASTC, UASTC and ETC1S normal maps hold X in RGB
@@ -149,8 +149,8 @@ Open the folder and accept the recommended extensions (rust-analyzer, CodeLLDB, 
 
 | Command | What it does |
 | --- | --- |
-| `encode IN -o OUT.ktx2\|OUT.dds\|OUT.astc [-f bc7] [-e 0-9] [-l λ] [--entropy off\|on\|auto] [--role albedo\|normal\|mask] [--normal-layout xy\|xyz] [--no-mips] [--alpha auto\|transparency\|data] [--alpha-cutoff C] [--zstd N]` | Encode with mips, optional RDO (ASTC: a light pass by default, `-l 0` for none); KTX2 (Zstd level N, 0 = raw), DDS or `.astc` (one level) by extension (ETC2/EAC, `uastc`, `etc1s`: KTX2 only; ASTC: KTX2 or `.astc`). `etc1s` ignores `--zstd`; its `-l` sets the file size (default 5) |
-| `decode IN.ktx2\|IN.dds\|IN.astc -o OUT.png [--level N] [--normal] [--astc-linear]` | Decode one mip level (a `.astc` file records no sRGB flag: it decodes as sRGB unless `--astc-linear`) |
+| `encode IN -o OUT.ktx2\|OUT.dds\|OUT.astc [-f bc7] [-e 0-9] [-l λ] [--light] [--entropy off\|on\|auto] [--role albedo\|normal\|mask] [--normal-layout xy\|xyz] [--no-mips] [--alpha auto\|transparency\|data] [--alpha-cutoff C] [--zstd N]` | Encode with mips, optional RDO (ASTC: a light, fast pass by default, `-l 0` for none, `-l λ` for a full search, `-l λ --light` for a light one); KTX2 (Zstd level N, 0 = raw), DDS or `.astc` (one level) by extension (ETC2/EAC, `uastc`, `etc1s`: KTX2 only; ASTC: KTX2 or `.astc`). `etc1s` ignores `--zstd`; its `-l` sets the file size (default 5) |
+| `decode IN.ktx2\|IN.dds\|IN.astc -o OUT.png [--level N] [--normal] [--linear]` | Decode one mip level (a `.astc` file records no sRGB flag: it decodes as sRGB unless `--linear`) |
 | `info IN.ktx2\|IN.astc` | Header, per-level offsets and sizes, key/value data |
 | `compare A B [--normal]` | PSNR (RGB, per channel, luma), SSIM, normal angular error |
 | `bench PATHS… [-f …] [-l …] [--csv] [--markdown]` | Size-vs-quality sweep across a corpus |
@@ -159,8 +159,9 @@ Open the folder and accept the recommended extensions (rust-analyzer, CodeLLDB, 
 | `synth [-o DIR]` | Write the procedural test set |
 | `gpu` | The GPU adapter, what it supports, and which formats it base-encodes |
 
-RDO knobs (on `encode`, `bench` and `check`): `--window`, `--max-back`, `--span-back`, `--chunk-bytes`, `--defer`, `--smooth-scale`, `--smooth-std`, `--smooth-window-std`,
-`--max-rms-ratio`, `--min-rms`, `--chain-depth` (1-16, default 16).
+`encode`, `bench` and `check` also take `--smooth-scale` (how much more an error counts in a flat block, which protects
+gradients), `--max-rms-ratio` and `--min-rms` (how far RDO may take a block from its closest encoding) and
+`--normal-weight` (for normal maps).
 
 **Alpha.** For BC7 colour textures alpha is transparency by default (`--alpha data` turns it off). The colour left under
 alpha-0 texels is replaced by a push-pull bleed of the visible colour around it, and mips average RGB weighted by alpha,
@@ -175,6 +176,30 @@ AVX2 encoder is faster at a few ms per megapixel. In the web demo, where the CPU
 WebGPU and win (BC7 effort 5: 42 vs 902 ms for a 512² mip chain in Chrome). Cargo features: `cli` (the `mipple` binary) and `gpu` (wgpu), both on by default;
 `default-features = false` builds the library alone.
 `--entropy` picks BC7 entropy-reduced base encoding: `auto` (default: on for λ ≥ 1), `on`, or `off` (v0.2 behaviour).
+
+## As a library
+
+```rust
+use mipple::{EncodeOptions, Format, Role, Surface, encode, ktx2};
+
+let image = Surface::load("rock_normal.png".as_ref())?;
+let mut opts = EncodeOptions::new(Format::Bc5).with_role(Role::Normal);
+opts.rdo.lambda = 1.0;
+let (texture, _) = encode(&image, &opts);
+std::fs::write("rock_normal.ktx2", ktx2::write(&texture, &ktx2::WriteOptions::default())?)?;
+```
+
+## What stays the same
+
+From 1.0 on, only a new major version removes or changes what the [library's documentation](https://docs.rs/mipple)
+shows, the options `mipple --help` lists, or their defaults. These can change in any version:
+
+- The bytes of a file. The encoder keeps getting better, so the same picture can come out different, but never as a file
+  that a reader of the format can't open.
+- `bench`, `check` and `synth`, options the help doesn't list, and library items the documentation leaves out (the
+  block encoders, for instance).
+- `--prep`, which is experimental: only mipple reads its files.
+- The oldest Rust that builds mipple, now 1.90.
 
 ## What's inside
 

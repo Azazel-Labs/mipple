@@ -939,7 +939,7 @@ logical CPUs) with every encoder on one thread pinned to CPU 1: `gh workflow run
 runs `scripts/compete_astc.py`). The encoders are mipple 6727c53; Intel's ISPC Texture Compressor 79ddbc9 built
 with ISPC 1.32.0 (`ispc_astc:<W>x<H>` in `bcn_harness`, its fast profile, the only ASTC profile it has for
 opaque images); and Arm's astcenc 5.7.1 (the prebuilt AVX2 release, `-cl`, presets fast / medium / thorough).
-All encode for linear decoding and are scored by `mipple score --astc-linear`: PSNR over RGB, luma SSIM, and
+All encode for linear decoding and are scored by `mipple score --linear`: PSNR over RGB, luma SSIM, and
 bits/texel after Zstd-19 and Deflate-9. Time is the sum over the images of each image's best of three runs:
 mipple's encode loop, the harness's block loop, astcenc's own "Coding time" line (none include loading or
 writing files). Runner CPUs differ from run to run, so times compare only within one run; this table is one
@@ -1002,7 +1002,7 @@ Against ISPC fast, effort 0 is 0.77 / 0.10 / 0.26 dB ahead at 4x4 / 6x6 / 8x8 wi
 ### Better on every metric at once: light RDO
 
 The effort settings above win on PSNR, SSIM and time but give up file size at 6x6 and 8x8. A light RDO
-pass that looks only one block back (`-l <λ> --max-back 1 --refine-back 1`: a whole copy of the previous
+pass that looks only one block back (`-l <λ> --light`: a whole copy of the previous
 block, its head with the weights re-chosen, and its weights with the endpoints refitted) closes that gap.
 With it, some setting beats each astcenc preset on all five columns at once (PSNR, SSIM, Zstd-19 and
 Deflate-9 bits/texel, and time) at every footprint. Same setup as above, mipple 8598d56. Each comparison is
@@ -1020,7 +1020,7 @@ one cloud run with both encoders on the same runner, so the times compare within
 | 8x8 | medium | effort 2 `-l 0.8` | 34.412 / 34.404 | 0.96468 / 0.96329 | 1.828 / 1.843 | 1.837 / 1.863 | 3.99 / 6.22 | EPYC 9V45 |
 | 8x8 | thorough | effort 6 `-l 0.5` | 34.665 / 34.635 | 0.96635 / 0.96589 | 1.881 / 1.917 | 1.889 / 1.926 | 27.13 / 32.76 | EPYC 9V74 |
 
-Each cell is mipple / astcenc; rows with a positive `-l` also pass `--max-back 1 --refine-back 1`, and `-l 0`
+Each cell is mipple / astcenc; rows with a positive `-l` also pass `--light`, and `-l 0`
 rows ran without RDO (these runs predate the default light pass below, so they passed no `-l`). In the same runs, with
 more room on some columns:
 
@@ -1039,7 +1039,7 @@ The 6x6 fast win is narrow on time (96%). The widest is 4x4 thorough: 42% of the
 (34.636 dB, 22.14 s).
 
 **The default.** Since bd55f3d `encode` runs the light pass for ASTC unless told otherwise: λ 0.03, 0.3
-and 0.5 at 4x4, 6x6 and 8x8 with `--max-back 1 --refine-back 1` (`-l 0` turns it off; an explicit λ keeps
+and 0.5 at 4x4, 6x6 and 8x8 with `--light` (`-l 0` turns it off; an explicit λ keeps
 the 256-block search). Measured locally on the same 24 images at the default effort 5, against effort 5 with
 no RDO:
 
@@ -1206,7 +1206,7 @@ effort 0 with RDO off (`-l 0`) beats ISPC fast on all five columns from 4x4 to 6
 
 Some setting beats astcenc thorough on all five columns at every footprint but 12x12 at ee1dd5a (same setup,
 one run each). At 5x4 and 5x5 that is effort 4 with the default λ (cloud bench 44259632980, EPYC 7763). At
-10x8 to 12x10 it is effort 6 or 7 with the light pass at λ 0.5 (`-l 0.5 --max-back 1 --refine-back 1`,
+10x8 to 12x10 it is effort 6 or 7 with the light pass at λ 0.5 (`-l 0.5 --light`,
 cloud bench 44264020722, EPYC 7763). Each cell is mipple / thorough:
 
 | footprint | mipple setting | PSNR dB | SSIM | Zstd-19 bpt | Deflate-9 bpt | time s |
@@ -1289,7 +1289,7 @@ on the same core: 67-93 s / 54-71 s / 52-64 s).
 
 BC5 and EAC RG11 store a normal's X and Y; the shader rebuilds Z = sqrt(1 - X² - Y²). An XY error
 moves the rebuilt unit normal by |Δn|² ≈ ΔX² + ΔY² + (XΔX + YΔY)²/Z², so the same XY error costs more
-on tilted texels. With `--role normal` (or `--normal`) the RDO scales each block's error by
+on tilted texels. With `--role normal` the RDO scales each block's error by
 1 + w·mean((X² + Y²)/2Z²) (Z² floored at 1/16; `--normal-weight w`, default 4). `bench` and `encode`
 report **lit PSNR** for normal maps: Lambert shading n·l averaged over every light direction has
 mean squared error |Δn|²/3, so lit PSNR is -10·log10(mean |Δn|²/3), a renderer's view of the error

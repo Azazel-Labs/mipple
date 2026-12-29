@@ -1,7 +1,7 @@
 //! The `.astc` container: a 16-byte header (magic, block footprint, 24-bit image size) and the
 //! blocks in raster order.
 
-use anyhow::{Result, ensure};
+use crate::error::{Context, Result, ensure};
 
 const MAGIC: u32 = 0x5CA1_AB13;
 
@@ -28,17 +28,23 @@ fn u24(b: &[u8]) -> u32 {
 
 /// Parses a `.astc` file (2D footprints only).
 pub fn read(bytes: &[u8]) -> Result<AstcFile> {
-    ensure!(bytes.len() >= 16, "not an .astc file: {} bytes", bytes.len());
+    ensure!(bytes.len() >= 16, Invalid, "not an .astc file: {} bytes", bytes.len());
     ensure!(
-        u32::from_le_bytes(bytes[..4].try_into()?) == MAGIC,
+        bytes[..4] == MAGIC.to_le_bytes(),
+        Invalid,
         "not an .astc file: bad magic"
     );
     let (bw, bh, bd) = (bytes[4] as u32, bytes[5] as u32, bytes[6] as u32);
-    ensure!(bd == 1 && u24(&bytes[13..16]) == 1, "3D ASTC is not supported");
+    ensure!(
+        bd == 1 && u24(&bytes[13..16]) == 1,
+        Unsupported,
+        "3D ASTC is not supported"
+    );
     // The header is untrusted: a footprint outside the 2D ones (4x4 to 12x12) would divide by
     // zero below, and the block count can exceed 32 bits.
     ensure!(
         (4..=12).contains(&bw) && (4..=12).contains(&bh),
+        Invalid,
         "not a 2D ASTC footprint: {bw}x{bh}"
     );
     let f = AstcFile {
@@ -49,9 +55,12 @@ pub fn read(bytes: &[u8]) -> Result<AstcFile> {
         blocks: Vec::new(),
     };
     let (gx, gy) = f.grid();
-    let n = usize::try_from(u64::from(gx) * u64::from(gy) * 16)?;
+    let n = usize::try_from(u64::from(gx) * u64::from(gy) * 16)
+        .ok()
+        .context("the image is too large")?;
     ensure!(
-        bytes.len() >= 16 + n,
+        bytes.len() - 16 >= n,
+        Invalid,
         ".astc file truncated: {} of {} block bytes",
         bytes.len() - 16,
         n

@@ -1,17 +1,17 @@
 //! Source images of any kind pixelsmelt reads, as the pixels the encoders take.
 
-use anyhow::{Result, ensure};
+use crate::error::{Error, Result, ensure};
 use pixelsmelt::{Channels, Format, Image, Keep, Loader, Sample};
 use std::path::Path;
 
 /// Reads the first picture of a file, at its largest size.
 pub fn open(path: &Path) -> Result<Image> {
-    flat(loader().open(path)?)
+    flat(loader().open(path).map_err(Error::from_other)?)
 }
 
 /// [`open`] for a file in memory. Its name says which kind it is for TGA, which has nothing else to tell it by.
 pub fn read(bytes: &[u8], name: &str) -> Result<Image> {
-    flat(loader().read(bytes, name)?)
+    flat(loader().read(bytes, name).map_err(Error::from_other)?)
 }
 
 fn loader() -> Loader {
@@ -20,8 +20,12 @@ fn loader() -> Loader {
 
 /// An encoder must not quietly take part of a picture, which pixelsmelt gives of a damaged file.
 fn flat(image: Image) -> Result<Image> {
-    ensure!(image.is_whole(), "the file is damaged or cut short");
-    ensure!(image.shape().depth == 1, "it's a volume, not a flat picture");
+    ensure!(image.is_whole(), Invalid, "the file is damaged or cut short");
+    ensure!(
+        image.shape().depth == 1,
+        Unsupported,
+        "it's a volume, not a flat picture"
+    );
     // Compressed textures are read too, as the pixels they decode to.
     Ok(image.decompress())
 }
@@ -38,7 +42,7 @@ pub fn rgba8(image: Image) -> Result<Vec<[u8; 4]>> {
     let opaque = !image.info().has_alpha();
     let float = sample(&image).is_some_and(Sample::is_float);
     let image = if float {
-        image.convert(Format::RGBA8)?
+        image.convert(Format::RGBA8).map_err(Error::from_other)?
     } else {
         image.to_rgba8()
     };
@@ -70,7 +74,9 @@ pub fn rgb32f(image: Image) -> Result<(Vec<[f32; 3]>, Values)> {
         Some(Sample::S8 | Sample::S16) => Values::Snorm,
         _ => Values::Unorm,
     };
-    let image = image.convert(Format::Plain(Channels::Rgb, Sample::F32))?;
+    let image = image
+        .convert(Format::Plain(Channels::Rgb, Sample::F32))
+        .map_err(Error::from_other)?;
     let floats = image.data().as_chunks().0.iter().map(|b| f32::from_ne_bytes(*b));
     let floats: Vec<f32> = floats.collect();
     Ok((floats.as_chunks().0.to_vec(), values))

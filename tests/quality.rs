@@ -46,7 +46,7 @@ fn rdo_trades_quality_for_size() {
     for (name, img) in corpus(128) {
         // ASTC's blocks are not 4x4, and ETC1S has no separate pass: their own tests cover them.
         let own = |f: Format| f.is_astc() || f == Format::Etc1s;
-        for format in Format::ALL.into_iter().filter(|&f| !own(f)) {
+        for format in Format::ALL.iter().copied().filter(|&f| !own(f)) {
             let w = format.error_weights();
             let (src, base) = encode_base(&img, format, 1);
             let base_data = flatten(format, &base);

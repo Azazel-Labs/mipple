@@ -3,14 +3,14 @@
 //!
 //! Reads legacy FourCC (DXT1, DXT4/DXT5, ATI1/BC4U, ATI2/BC5U) and DX10-extended headers; writes DX10.
 //! DXGI has no ETC2 or EAC formats and Direct3D does not use its ASTC values, so those are KTX2
-//! only (ASTC can also go to a `.astc` file) and [`write`] rejects them ([`supports`]).
+//! only (ASTC can also go to a `.astc` file) and [`write()`] rejects them ([`supports`]).
 
 // Header fields are untrusted: sizes and offsets go through checked conversions and arithmetic.
 #![warn(clippy::cast_possible_truncation, clippy::cast_possible_wrap, clippy::cast_sign_loss)]
 
+use crate::error::{Context, Result, bail, ensure};
 use crate::format::Format;
 use crate::pipeline::{EncodedTexture, Level};
-use anyhow::{Context, Result, bail, ensure};
 
 const MAGIC: &[u8; 4] = b"DDS ";
 const HEADER_LEN: usize = 124;
@@ -34,7 +34,7 @@ fn dxgi(format: Format, srgb: bool) -> Option<u32> {
     })
 }
 
-/// Whether [`write`] can store `format` (the BC formats; not ETC2, EAC, ASTC or Basis Universal).
+/// Whether [`write()`] can store `format` (the BC formats; not ETC2, EAC, ASTC or Basis Universal).
 pub fn supports(format: Format) -> bool {
     dxgi(format, false).is_some()
 }
@@ -65,6 +65,7 @@ fn u32_field(v: usize) -> u32 {
 pub fn write(tex: &EncodedTexture) -> Result<Vec<u8>> {
     let Some(dxgi) = dxgi(tex.format, tex.srgb) else {
         bail!(
+            Unsupported,
             "DDS has no {} format (it carries BC formats only, not ETC2, EAC or ASTC); write KTX2 instead",
             tex.format
         );
@@ -100,7 +101,11 @@ pub fn write(tex: &EncodedTexture) -> Result<Vec<u8>> {
 
 /// Reads all levels present in a DDS file.
 pub fn read(bytes: &[u8]) -> Result<EncodedTexture> {
-    ensure!(bytes.len() >= 4 + HEADER_LEN && &bytes[..4] == MAGIC, "not a DDS file");
+    ensure!(
+        bytes.len() >= 4 + HEADER_LEN && &bytes[..4] == MAGIC,
+        Invalid,
+        "not a DDS file"
+    );
     let dw = |i: usize| u32::from_le_bytes(bytes[4 + 4 * i..8 + 4 * i].try_into().unwrap());
     let (height, width) = (dw(2), dw(3));
     // At most 32 levels: a u32 dimension halves to 1 by then.
@@ -109,19 +114,23 @@ pub fn read(bytes: &[u8]) -> Result<EncodedTexture> {
     let mut offset = 4 + HEADER_LEN;
     let (format, srgb) = match &fourcc {
         b"DX10" => {
-            ensure!(bytes.len() >= offset + DX10_LEN, "truncated DX10 header");
+            ensure!(bytes.len() >= offset + DX10_LEN, Invalid, "truncated DX10 header");
             let fmt = u32::from_le_bytes(bytes[offset..offset + 4].try_into().unwrap());
             offset += DX10_LEN;
             match from_dxgi(fmt) {
                 Some(f) => f,
-                None => bail!("unsupported DXGI format {fmt}"),
+                None => bail!(Unsupported, "unsupported DXGI format {fmt}"),
             }
         }
         b"DXT1" => (Format::Bc1, false),
         b"DXT4" | b"DXT5" => (Format::Bc3, false),
         b"ATI1" | b"BC4U" => (Format::Bc4, false),
         b"ATI2" | b"BC5U" => (Format::Bc5, false),
-        other => bail!("unsupported DDS FourCC {:?}", String::from_utf8_lossy(other)),
+        other => bail!(
+            Unsupported,
+            "unsupported DDS FourCC {:?}",
+            String::from_utf8_lossy(other)
+        ),
     };
     let mut levels = Vec::new();
     for li in 0..mip_count {
@@ -130,7 +139,7 @@ pub fn read(bytes: &[u8]) -> Result<EncodedTexture> {
             .level_bytes(w, h)
             .with_context(|| format!("DDS level {li}: {w}x{h} is too large"))?;
         let Some(data) = offset.checked_add(n).and_then(|end| bytes.get(offset..end)) else {
-            ensure!(li > 0, "DDS truncated: level 0 needs {n} bytes");
+            ensure!(li > 0, Invalid, "DDS truncated: level 0 needs {n} bytes");
             break; // tolerate files that claim more mips than they hold
         };
         levels.push(Level {
@@ -146,7 +155,7 @@ pub fn read(bytes: &[u8]) -> Result<EncodedTexture> {
         width,
         height,
         levels,
-        swizzle: None,
+        normal_layout: None,
     })
 }
 
@@ -180,7 +189,7 @@ mod tests {
 
     #[test]
     fn roundtrip() {
-        for format in Format::ALL {
+        for &format in Format::ALL {
             let img = crate::synth::foliage(40);
             let mut o = EncodeOptions::new(format);
             o.effort = 0;

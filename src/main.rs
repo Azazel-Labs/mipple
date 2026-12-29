@@ -6,7 +6,7 @@ use mipple::bench::{self, BenchConfig};
 use mipple::gpu::Gpu;
 use mipple::hdr::{self, HdrSurface};
 use mipple::pipeline::{self, EncodeOptions, NormalLayout, Role};
-use mipple::{EntropyMode, Format, RdoParams, Surface, astc, dds, ktx2, metrics, synth};
+use mipple::{AlphaMode, EntropyMode, Format, RdoParams, Surface, astc_file, dds, ktx2, metrics, synth};
 use std::path::PathBuf;
 use std::time::Instant;
 
@@ -35,9 +35,8 @@ enum Cmd {
         /// Mip level to decode.
         #[arg(long, default_value_t = 0)]
         level: usize,
-        /// Normal map: reconstruct Z (blue) for BC5, and for ASTC, UASTC and ETC1S read the `rrrg`
-        /// layout of `--role normal` and astcenc's `-normal` (X from green, Y from alpha) back to X and
-        /// Y in red and green with Z in blue.
+        /// Normal map: work out Z (blue) for BC5, and for ASTC, UASTC and ETC1S files that keep only X and Y (a .astc
+        /// file is taken to), which come back in red and green.
         #[arg(long)]
         normal: bool,
         #[command(flatten)]
@@ -67,10 +66,12 @@ enum Cmd {
         /// Also report normal-map angular error.
         #[arg(long)]
         normal: bool,
+        /// Zstd level of the size reported.
         #[arg(long, default_value_t = 19)]
-        zstd_level: i32,
+        zstd: i32,
+        /// Deflate level of the size reported.
         #[arg(long, default_value_t = 9)]
-        deflate_level: u32,
+        deflate: u32,
         /// Label for the CSV row (e.g. "bc7enc_rdo z=1").
         #[arg(long)]
         label: Option<String>,
@@ -101,73 +102,74 @@ struct AstcDecodeArgs {
     /// Decode .astc input as linear (UNORM) rather than sRGB, the mode `encode` targets for color
     /// textures. Ignored for KTX2 and DDS, which record it.
     #[arg(long)]
-    astc_linear: bool,
+    linear: bool,
 }
 
+/// How RDO weighs errors, and (hidden from the help) how it searches: those change as the search does.
 #[derive(Args, Clone)]
 struct RdoArgs {
     /// LZ window the rate model searches, in bytes [default: 16384 for BC7 and UASTC, 8192 for BC1/BC3/ETC2,
     /// 3072 for BC5/EAC RG11, 2048 for BC4/EAC R11].
-    #[arg(long)]
+    #[arg(long, hide = true)]
     window: Option<usize>,
     /// Previous blocks to try copying from (also capped by --window) [default: 128 for BC4/BC5
     /// and 8 for BC7 with the localized search, 256 otherwise].
-    #[arg(long)]
+    #[arg(long, hide = true)]
     max_back: Option<usize>,
     /// Nearest previous blocks to also try partial byte-span copies from [default: 8 for BC1/BC4,
     /// 0 otherwise].
-    #[arg(long)]
+    #[arg(long, hide = true)]
     span_back: Option<usize>,
     /// Previous blocks whose single fields are tried in the chosen block after the search
     /// (0 disables) [default: 256 for BC1/BC3/BC4, ETC2 RGBA and EAC, 64 for BC7, 0 for BC5
     /// and ETC2 RGB]. For ASTC and UASTC, how far back earlier heads are re-weighted and earlier weights
     /// refitted [default: 256, for UASTC 64].
-    #[arg(long)]
+    #[arg(long, hide = true)]
     refine_back: Option<usize>,
     /// Beyond --max-back, earlier blocks whose endpoints are tried re-indexed, each distinct pair
     /// once (BC7 also tries whole-block copies; 0 disables; capped by --window except for
     /// BC4/BC5) [default: 1024 for BC1/BC4/BC5/BC7, 0 otherwise].
-    #[arg(long)]
+    #[arg(long, hide = true)]
     far_back: Option<usize>,
     /// Localized search: beyond --max-back, earlier blocks of the chunk picked by the learned
     /// ranker for the full search (0 disables) [default: 16 for BC5, 8 for BC7, 32 for BC4, 0 otherwise;
     /// BC4/BC5/BC7 only].
-    #[arg(long)]
+    #[arg(long, hide = true)]
     local: Option<usize>,
     /// BC7 localized search: how many blocks back the ranker's prefilter scans [default: 512].
-    #[arg(long)]
+    #[arg(long, hide = true)]
     local_reach: Option<usize>,
     /// BC7 localized search: blocks each prefilter key passes to the ranker [default: 8].
-    #[arg(long)]
+    #[arg(long, hide = true)]
     local_m: Option<usize>,
     /// Bytes per independently optimized chunk (the unit of parallelism; matches are not
     /// searched across chunks) [default: 65536 for BC7 and UASTC, 16384 otherwise].
-    #[arg(long)]
+    #[arg(long, hide = true)]
     chunk_bytes: Option<usize>,
     /// Deferred decision: when a block's runner-up scores within this fraction of its best, the
     /// next block is searched after each and the better pair kept (0 disables) [default: 0.15 for
     /// BC7, 0.3 otherwise].
-    #[arg(long)]
+    #[arg(long, hide = true)]
     defer: Option<f32>,
-    /// Distortion multiplier for flat blocks (protects gradients).
+    /// How much more an error counts in a perfectly flat block, which protects gradients.
     #[arg(long, default_value_t = 4.0)]
     smooth_scale: f32,
     /// Channel standard deviation at which a block gets half the extra weight; flatter blocks
     /// approach --smooth-scale, busier ones 1.
-    #[arg(long, alias = "smooth-max-std", default_value_t = 12.0)]
+    #[arg(long, hide = true, default_value_t = 12.0)]
     smooth_std: f32,
     /// Measure smoothness over the four 8x8 windows containing each block (the windows SSIM
     /// uses), with this standard deviation at half weight, instead of over the block alone with
     /// --smooth-std (0 uses the block alone).
-    #[arg(long, default_value_t = 16.0)]
+    #[arg(long, hide = true, default_value_t = 16.0)]
     smooth_window_std: f32,
     /// Extra weight on each candidate's luma error (Rec. 709), which SSIM measures, on top of
     /// its RGB error: higher trades PSNR for SSIM at the same size (0 disables) [default: 0.25
     /// for BC7, 0 for other formats, normal maps and --role mask].
-    #[arg(long)]
+    #[arg(long, hide = true)]
     luma_weight: Option<f32>,
     /// Hash-chain depth of the rate model's match finder.
-    #[arg(long, default_value_t = 16, value_parser = clap::value_parser!(u8).range(1..=16))]
+    #[arg(long, hide = true, default_value_t = 16, value_parser = clap::value_parser!(u8).range(1..=16))]
     chain_depth: u8,
     /// Reject candidates whose RMS error exceeds this multiple of the base encoding's.
     #[arg(long, default_value_t = 10.0)]
@@ -184,28 +186,26 @@ struct RdoArgs {
 
 impl RdoArgs {
     fn params(&self, lambda: f32) -> RdoParams {
-        RdoParams {
-            lambda,
-            window: self.window,
-            max_back: self.max_back,
-            span_back: self.span_back,
-            refine_back: self.refine_back,
-            far_back: self.far_back,
-            local_k: self.local,
-            local_reach: self.local_reach,
-            local_m: self.local_m,
-            chunk_bytes: self.chunk_bytes,
-            defer: self.defer,
-            smooth_scale: self.smooth_scale,
-            smooth_std: self.smooth_std,
-            smooth_window_std: self.smooth_window_std,
-            luma_weight: self.luma_weight,
-            max_rms_ratio: self.max_rms_ratio,
-            min_rms: self.min_rms,
-            chain_depth: self.chain_depth as usize,
-            normal_weight: self.normal_weight,
-            ..RdoParams::default()
-        }
+        let mut p = RdoParams::with_lambda(lambda);
+        p.window = self.window;
+        p.max_back = self.max_back;
+        p.span_back = self.span_back;
+        p.refine_back = self.refine_back;
+        p.far_back = self.far_back;
+        p.local_k = self.local;
+        p.local_reach = self.local_reach;
+        p.local_m = self.local_m;
+        p.chunk_bytes = self.chunk_bytes;
+        p.defer = self.defer;
+        p.smooth_scale = self.smooth_scale;
+        p.smooth_std = self.smooth_std;
+        p.smooth_window_std = self.smooth_window_std;
+        p.luma_weight = self.luma_weight;
+        p.max_rms_ratio = self.max_rms_ratio;
+        p.min_rms = self.min_rms;
+        p.chain_depth = self.chain_depth as usize;
+        p.normal_weight = self.normal_weight;
+        p
     }
 }
 
@@ -223,13 +223,15 @@ struct EncodeArgs {
     /// Encoder effort, 0 (fastest) to 9 (best); 5 is balanced.
     #[arg(short, long, default_value_t = mipple::format::DEFAULT_EFFORT, value_parser = clap::value_parser!(u8).range(0..=9))]
     effort: u8,
-    /// RDO lambda; 0 disables RDO. Try 0.5 – 4. Default 0, except for ASTC, which gets a light
-    /// pass looking one block back (`--max-back 1 --refine-back 1` unless given) at 0.03 (4x4),
-    /// 0.3 (6x6), 0.5 (8x8), 2 (10x8), 3.5 (10x10), 4.5 (12x10) or 6 (12x12), other footprints
-    /// between by texel count. An explicit λ for ASTC searches 256 blocks back unless limited;
-    /// with `--max-back 1 --refine-back 1` it runs the light pass at that λ.
+    /// RDO lambda, how much quality to give for a smaller file; 0 disables RDO. Try 0.5 – 4. Default 0, except for
+    /// ETC1S, where it sets the size (default 5), and ASTC, which gets a --light pass at 0.03 (4x4), 0.3 (6x6),
+    /// 0.5 (8x8), 2 (10x8), 3.5 (10x10), 4.5 (12x10) or 6 (12x12), other footprints between by texel count.
     #[arg(short, long)]
     lambda: Option<f32>,
+    /// ASTC with a --lambda of your own: only look one block back, as without one, which is much faster than the full
+    /// search.
+    #[arg(long)]
+    light: bool,
     /// Treat the input as linear data (default for BC4/BC5; for BC6H, 8-bit input as linear 0-1
     /// instead of sRGB).
     #[arg(long, conflicts_with = "srgb")]
@@ -250,17 +252,14 @@ struct EncodeArgs {
     /// for loaders that expect that, such as glTF's (three.js, Babylon.js).
     #[arg(long, value_enum, default_value_t = NormalLayout::Xy)]
     normal_layout: NormalLayout,
-    /// Same as --role normal.
-    #[arg(long, conflicts_with = "role")]
-    normal: bool,
     /// Only encode the top level (always, for an .astc output).
     #[arg(long)]
     no_mips: bool,
     /// What alpha means. transparency: the colour under alpha 0 is bled from the visible colour
     /// around it (no dark mip fringes) and costs no bits; data: an independent channel; auto:
     /// transparency for BC3, BC7, ETC2 RGBA8, ASTC, UASTC and ETC1S colour textures.
-    #[arg(long, value_enum, default_value_t = mipple::alpha::AlphaMode::Auto)]
-    alpha: mipple::alpha::AlphaMode,
+    #[arg(long, value_enum, default_value_t = AlphaMode::Auto)]
+    alpha: AlphaMode,
     /// Alpha-test cutoff (0-1) whose coverage every mip keeps, for cutouts (foliage, fences)
     /// that would otherwise thin out at a distance.
     #[arg(long, value_parser = parse_unit)]
@@ -268,14 +267,11 @@ struct EncodeArgs {
     /// Zstd level for KTX2 supercompression; 0 stores raw blocks.
     #[arg(long, default_value_t = 19)]
     zstd: i32,
-    /// Tuning only: ASTC search settings replacing every effort's (see `astc::encode::set_tune`).
-    #[arg(long, hide = true)]
-    astc_tune: Option<String>,
     /// Entropy-reduced BC7 base encoding (bc7enc `-e` style): off, on, or auto (on when λ ≥ 1).
     #[arg(long, value_enum, default_value_t = EntropyMode::default())]
     entropy: EntropyMode,
-    /// Lossless field split of the blocks before Zstd (BC7Prep-style; 4-8% smaller without RDO).
-    /// Not standard KTX2: readers must undo it (mipple's does, flagged by the `mipple.prep` key).
+    /// Experimental: rearrange the blocks' bits before Zstd, without loss (4-8% smaller without RDO). The file is not
+    /// standard KTX2 then: only mipple reads it.
     #[arg(long, value_enum, default_value_t = mipple::ktx2::PrepMode::Off)]
     prep: mipple::ktx2::PrepMode,
     /// Base-encode on the CPU only. By default the GPU encodes the formats where its encoder is
@@ -300,10 +296,12 @@ struct BenchArgs {
     lambdas: Vec<f32>,
     #[arg(short, long, default_value_t = mipple::format::DEFAULT_EFFORT, value_parser = clap::value_parser!(u8).range(0..=9))]
     effort: u8,
+    /// Zstd level of the sizes reported.
     #[arg(long, default_value_t = 19)]
-    zstd_level: i32,
+    zstd: i32,
+    /// Deflate level of the sizes reported.
     #[arg(long, default_value_t = 9)]
-    deflate_level: u32,
+    deflate: u32,
     /// Write every row as CSV.
     #[arg(long)]
     csv: Option<PathBuf>,
@@ -334,7 +332,7 @@ struct CheckArgs {
     /// Write this run as the new baseline instead of comparing.
     #[arg(long)]
     update_baseline: bool,
-    #[arg(short, long, value_enum, value_delimiter = ',', default_values_t = Format::ALL)]
+    #[arg(short, long, value_enum, value_delimiter = ',', default_values_t = Format::ALL.iter().copied())]
     formats: Vec<Format>,
     #[arg(short, long, value_delimiter = ',', default_values_t = mipple::check::DEFAULT_LAMBDAS)]
     lambdas: Vec<f32>,
@@ -400,7 +398,7 @@ fn main() -> Result<()> {
         Cmd::Info { input } => {
             let bytes = std::fs::read(&input)?;
             if bytes.starts_with(&ASTC_MAGIC) {
-                let f = astc::file::read(&bytes)?;
+                let f = astc_file::read(&bytes)?;
                 println!(
                     "{}: {}x{}, ASTC {}x{} footprint ({}), 1 level, {} block bytes (the decode mode is not recorded)",
                     input.display(),
@@ -475,8 +473,8 @@ fn main() -> Result<()> {
             source,
             encoded,
             normal,
-            zstd_level,
-            deflate_level,
+            zstd: zstd_level,
+            deflate: deflate_level,
             label,
             secs,
             csv,
@@ -552,7 +550,7 @@ fn main() -> Result<()> {
             );
             println!("  compute shaders: {}", if i.compute { "yes" } else { "no" });
             println!("  BC texture sampling: {}", if i.bc_textures { "yes" } else { "no" });
-            for f in Format::ALL {
+            for &f in Format::ALL {
                 println!(
                     "  {f}: {}{}",
                     if !gpu.encodes(f) {
@@ -580,7 +578,8 @@ const ASTC_MAGIC: [u8; 4] = 0x5CA1_AB13u32.to_le_bytes();
 /// The ASTC format with this block footprint, if mipple has one.
 fn astc_format(bw: u32, bh: u32) -> Option<Format> {
     Format::ALL
-        .into_iter()
+        .iter()
+        .copied()
         .find(|f| f.is_astc() && f.block_dims() == (bw, bh))
 }
 
@@ -596,16 +595,16 @@ fn load_encoded(path: &std::path::Path, astc: AstcDecodeArgs, normal: bool) -> R
     let bytes = std::fs::read(path).with_context(|| format!("reading {}", path.display()))?;
     let mut tex = read_encoded(path, &bytes, astc)?;
     if normal && has_ext(path, "astc") {
-        tex.swizzle = Some(pipeline::NORMAL_SWIZZLE.to_owned());
+        tex.normal_layout = Some(NormalLayout::Xy);
     }
     Ok(tex)
 }
 
 fn read_encoded(path: &std::path::Path, bytes: &[u8], astc: AstcDecodeArgs) -> Result<mipple::EncodedTexture> {
     if bytes.starts_with(b"DDS ") {
-        dds::read(bytes)
+        Ok(dds::read(bytes)?)
     } else if bytes.starts_with(&ASTC_MAGIC) {
-        let f = astc::file::read(bytes)?;
+        let f = astc_file::read(bytes)?;
         let Some(format) = astc_format(f.bw, f.bh) else {
             bail!(
                 "{}: ASTC {}x{} blocks are not a 2D LDR footprint",
@@ -614,20 +613,14 @@ fn read_encoded(path: &std::path::Path, bytes: &[u8], astc: AstcDecodeArgs) -> R
                 f.bh
             );
         };
-        Ok(mipple::EncodedTexture {
-            format,
-            srgb: !astc.astc_linear,
+        let level = pipeline::Level {
             width: f.width,
             height: f.height,
-            levels: vec![pipeline::Level {
-                width: f.width,
-                height: f.height,
-                data: f.blocks,
-            }],
-            swizzle: None,
-        })
+            data: f.blocks,
+        };
+        Ok(mipple::EncodedTexture::new(format, !astc.linear, vec![level]))
     } else {
-        ktx2::read(bytes)
+        Ok(ktx2::read(bytes)?)
     }
 }
 
@@ -720,7 +713,6 @@ fn encode_bc6h(a: &EncodeArgs) -> Result<()> {
     let (tex, report) = pipeline::encode_hdr(&src, &opts);
     let encode_secs = t.elapsed().as_secs_f64();
     let is_dds = a.output.extension().is_some_and(|e| e.eq_ignore_ascii_case("dds"));
-    let zstd = (a.zstd > 0).then_some(a.zstd);
     let sc_params = format!(
         "--format {} --effort {} --lambda {} --zstd {}",
         a.format, a.effort, opts.rdo.lambda, a.zstd
@@ -728,7 +720,7 @@ fn encode_bc6h(a: &EncodeArgs) -> Result<()> {
     let bytes = if is_dds {
         dds::write(&tex)?
     } else {
-        ktx2::write(&tex, zstd, Some(&sc_params), a.prep)?
+        write_ktx2(&tex, a, sc_params)?
     };
     std::fs::write(&a.output, &bytes).with_context(|| format!("writing {}", a.output.display()))?;
     let raw: usize = tex.levels.iter().map(|l| l.data.len()).sum();
@@ -780,8 +772,9 @@ fn encode_bc6h(a: &EncodeArgs) -> Result<()> {
 }
 
 fn encode(a: EncodeArgs) -> Result<()> {
-    if let Some(t) = &a.astc_tune {
-        mipple::astc::encode::set_tune(t).map_err(anyhow::Error::msg)?;
+    // Tuning runs: ASTC search settings that replace every effort's.
+    if let Ok(t) = std::env::var("MIPPLE_ASTC_TUNE") {
+        mipple::astc::encode::set_tune(&t).map_err(anyhow::Error::msg)?;
     }
     if a.format.is_bc6h() {
         return encode_bc6h(&a);
@@ -820,17 +813,14 @@ fn encode(a: EncodeArgs) -> Result<()> {
     if is_astc_file && a.prep != mipple::ktx2::PrepMode::Off {
         eprintln!("note: --prep applies to KTX2 only; the .astc file stores plain blocks");
     }
-    let mut opts = EncodeOptions::new(a.format);
+    if a.light && !a.format.is_astc() {
+        bail!("--light is for ASTC formats, not {}", a.format);
+    }
+    let mut opts = EncodeOptions::new(a.format).with_role(a.role);
     opts.effort = a.effort;
     opts.entropy = a.entropy;
-    let role = if a.normal { Role::Normal } else { a.role };
-    opts = opts.with_role(role);
     opts.normal_layout = a.normal_layout;
-    if a.linear {
-        opts.srgb = false;
-    } else if a.srgb {
-        opts.srgb = true;
-    }
+    opts.srgb = (a.linear || a.srgb).then_some(a.srgb);
     opts.mips = !a.no_mips && !is_astc_file;
     opts.alpha = a.alpha;
     opts.alpha_cutoff = a.alpha_cutoff;
@@ -842,21 +832,21 @@ fn encode(a: EncodeArgs) -> Result<()> {
         mipple::GpuMode::Auto
     };
     opts.rdo = match a.lambda {
-        // `--max-back 1 --refine-back 1` with a λ: the light pass at that λ.
-        Some(lambda) if a.rdo.max_back == Some(1) && a.rdo.refine_back == Some(1) => RdoParams {
-            lambda,
-            ..a.rdo.params(lambda).light_astc(a.format, a.effort)
-        },
+        Some(lambda) if a.light => {
+            let mut p = a.rdo.params(lambda).light_astc(a.format, a.effort);
+            p.lambda = lambda;
+            p
+        }
         Some(lambda) => a.rdo.params(lambda),
         None => a.rdo.params(0.0).light_astc(a.format, a.effort),
     };
-    if role == Role::Mask {
-        // Data channels: their luma means nothing.
-        opts.rdo.luma_weight.get_or_insert(0.0);
-    }
     opts.rdo.verify_zstd_level = (a.zstd > 0).then_some(a.zstd);
 
-    let surfaces = a.input.iter().map(|i| Surface::load(i)).collect::<Result<Vec<_>>>()?;
+    let surfaces = a
+        .input
+        .iter()
+        .map(|i| Surface::load(i))
+        .collect::<Result<Vec<_>, _>>()?;
     // Start rayon's worker threads before timing, as a long-running host application would.
     rayon::broadcast(|_| ());
     let t = Instant::now();
@@ -876,6 +866,13 @@ fn encode(a: EncodeArgs) -> Result<()> {
     Ok(())
 }
 
+fn write_ktx2(tex: &mipple::EncodedTexture, a: &EncodeArgs, params: String) -> Result<Vec<u8>> {
+    let mut o = ktx2::WriteOptions::zstd((a.zstd > 0).then_some(a.zstd));
+    o.params = Some(params);
+    o.prep = a.prep;
+    Ok(ktx2::write(tex, &o)?)
+}
+
 /// Writes one texture of [`encode`] and prints its report.
 #[expect(clippy::too_many_arguments, reason = "the pieces of one encode's report")]
 fn write_encoded(
@@ -891,7 +888,6 @@ fn write_encoded(
 ) -> Result<()> {
     let is_dds = has_ext(output, "dds");
     let is_astc_file = has_ext(output, "astc");
-    let zstd = (a.zstd > 0).then_some(a.zstd);
     let sc_params = if a.format == Format::Etc1s {
         format!(
             "--format {} --effort {} --lambda {}",
@@ -922,7 +918,7 @@ fn write_encoded(
         dds::write(tex)?
     } else if is_astc_file {
         let (bw, bh) = tex.format.block_dims();
-        astc::file::write(&astc::file::AstcFile {
+        astc_file::write(&astc_file::AstcFile {
             bw,
             bh,
             width: tex.width,
@@ -930,12 +926,12 @@ fn write_encoded(
             blocks: tex.levels[0].data.clone(),
         })
     } else {
-        ktx2::write(tex, zstd, Some(&sc_params), a.prep)?
+        write_ktx2(tex, a, sc_params)?
     };
     std::fs::write(output, &bytes).with_context(|| format!("writing {}", output.display()))?;
 
     let raw: usize = tex.levels.iter().map(|l| l.data.len()).sum();
-    let dec = pipeline::decode_level(tex, 0, opts.normal_map);
+    let dec = pipeline::decode_level(tex, 0, a.role == Role::Normal);
     // Such a normal map keeps only X and Y (decoded back to red and green, Z reconstructed).
     let channels = if opts.block_opts().luma_alpha {
         vec![0, 1]
@@ -966,14 +962,14 @@ fn write_encoded(
             if tex.srgb {
                 ""
             } else {
-                " (mipple decode/score --astc-linear)"
+                " (mipple decode/score --linear)"
             }
         );
     }
     println!(
         "  level 0 PSNR {:.2} dB{}",
         metrics::psnr(surface, &dec, &channels),
-        if opts.normal_map {
+        if a.role == Role::Normal {
             format!(
                 ", normal error {:.2}°, lit PSNR {:.2} dB",
                 metrics::normal_angle_error_deg(surface, &dec),
@@ -1037,18 +1033,17 @@ fn run_bench(a: BenchArgs) -> Result<()> {
     if !lambdas.contains(&0.0) {
         lambdas.insert(0, 0.0);
     }
+    let mut rdo = a.rdo.params(0.0);
+    rdo.verify_zstd_level = Some(a.zstd);
     let cfg = BenchConfig {
         inputs,
         formats: a.formats.clone(),
         lambdas,
         effort: a.effort,
         entropy: a.entropy,
-        rdo: RdoParams {
-            verify_zstd_level: Some(a.zstd_level),
-            ..a.rdo.params(0.0)
-        },
-        zstd_level: a.zstd_level,
-        deflate_level: a.deflate_level,
+        rdo,
+        zstd_level: a.zstd,
+        deflate_level: a.deflate,
     };
     println!(
         "Benchmarking {} image(s) × {} format(s) × {} lambda(s), effort {}, zstd -{}, deflate -{}",
@@ -1085,16 +1080,15 @@ fn run_check(a: CheckArgs) -> Result<()> {
         lambdas.insert(0, 0.0);
     }
     let zstd_level = 19;
+    let mut rdo = a.rdo.params(0.0);
+    rdo.verify_zstd_level = Some(zstd_level);
     let cfg = BenchConfig {
         inputs: Vec::new(),
         formats: a.formats.clone(),
         lambdas,
         effort: a.effort,
         entropy: a.entropy,
-        rdo: RdoParams {
-            verify_zstd_level: Some(zstd_level),
-            ..a.rdo.params(0.0)
-        },
+        rdo,
         zstd_level,
         deflate_level: 9,
     };
@@ -1115,7 +1109,7 @@ fn run_check(a: CheckArgs) -> Result<()> {
         match cfg.entropy {
             EntropyMode::Off => ", entropy off",
             EntropyMode::On => ", entropy on",
-            EntropyMode::Auto => ", entropy auto",
+            _ => ", entropy auto",
         }
     );
     let t = Instant::now();

@@ -104,7 +104,7 @@ mod tests {
     #[test]
     fn roundtrips_real_and_random_blocks() {
         let surf = crate::synth::foliage(64);
-        for format in Format::ALL {
+        for &format in Format::ALL {
             for effort in [0u8, 5] {
                 let opts = crate::pipeline::EncodeOptions {
                     effort,
@@ -133,7 +133,7 @@ mod tests {
     #[test]
     fn damage_is_refused_not_a_crash() {
         let surf = crate::synth::foliage(32);
-        for format in Format::ALL {
+        for &format in Format::ALL {
             let mut opts = crate::pipeline::EncodeOptions::new(format);
             opts.effort = 0;
             let (tex, _) = crate::pipeline::encode(&surf, &opts);
@@ -154,7 +154,7 @@ mod tests {
     #[test]
     #[ignore = "diagnostic report; run by hand with --nocapture"]
     fn sizes() {
-        for format in Format::ALL {
+        for &format in Format::ALL {
             for lambda in [0.0f32, 1.0, 4.0] {
                 let (mut z0, mut z1, mut d0, mut d1) = (0usize, 0usize, 0usize, 0usize);
                 for k in 1..=6 {

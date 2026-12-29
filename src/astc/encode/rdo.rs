@@ -33,7 +33,7 @@ const REFIT_BACK: usize = 256;
 /// Polish passes over the re-chosen half of a candidate.
 const PASSES: usize = 1;
 
-/// Tuning runs (`--astc-tune`'s 14th and 15th values): the reweighted candidate's polish passes
+/// Tuning runs (`MIPPLE_ASTC_TUNE`'s 14th and 15th values): the reweighted candidate's polish passes
 /// (`None`: not tried) and whether the refitted candidate is tried (`None`: as the settings say).
 pub(super) static TUNE: std::sync::OnceLock<(Option<usize>, Option<bool>)> = std::sync::OnceLock::new();
 
@@ -819,7 +819,7 @@ fn optimize_chunk(
 /// 3 or more bytes shared with the previous block. A match after a match in this block or the
 /// previous one costs a repeat offset (3 bits), otherwise [`LIGHT_NEW_MATCH`], plus its length.
 ///
-/// The full pass at the same settings (`-l` with `--max-back 1 --refine-back 1`) builds the same
+/// The full pass at the same settings (`-l` with `--light`) builds the same
 /// three candidates but prices each with the LZ model, which costs more than they do. On Kodak-24 at
 /// effort 0 (local, one thread) this pass gives files 0.08-0.29% smaller at 4x4-8x5 for 0.004-0.006
 /// dB (5x5: 4.554 bpt and 40.788 dB against 4.567 and 40.794), in 0.2-0.4 s less of the full
@@ -1115,7 +1115,7 @@ mod tests {
     #[test]
     fn candidates_score_their_decode() {
         let images = [crate::synth::bricks(64), crate::synth::cutout(64)];
-        for format in Format::ALL.into_iter().filter(|f| f.is_astc()) {
+        for format in Format::ALL.iter().copied().filter(|f| f.is_astc()) {
             for light in [false, true] {
                 let p = RdoParams {
                     lambda: 4.0,

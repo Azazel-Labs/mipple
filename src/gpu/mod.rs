@@ -45,6 +45,7 @@ const ENCODERS: &[Format] = &[Format::Bc1, Format::Bc4, Format::Bc5, Format::Bc7
 
 /// What an adapter is and what it supports.
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub struct GpuInfo {
     /// Adapter name, e.g. "NVIDIA GeForce RTX 4070".
     pub name: String,
@@ -116,11 +117,13 @@ impl Gpu {
     }
 
     /// Whether this build has a GPU kernel for `format` at `opts` (see [`Gpu::kernel_scope`]).
+    #[doc(hidden)]
     pub fn has_kernel(format: Format, opts: BlockOpts) -> bool {
         Self::has_encoder(format) && covers(format, opts)
     }
 
     /// The efforts a format's kernel covers, for messages.
+    #[doc(hidden)]
     pub fn kernel_scope(format: Format) -> &'static str {
         match format {
             Format::Bc1 => "efforts 0-1",
@@ -131,6 +134,7 @@ impl Gpu {
 
     /// Whether [`crate::pipeline::GpuMode::Auto`] picks the GPU encoder for `format` at `opts`:
     /// only where it beats the CPU encoder (see the kernel list in the module docs).
+    #[doc(hidden)]
     pub fn preferred(format: Format, opts: BlockOpts) -> bool {
         let _ = opts;
         match format {
@@ -160,6 +164,7 @@ impl Gpu {
     /// same blocks as the CPU encoder. `None` when [`Gpu::encodes`] is false for `format`, when
     /// the surface exceeds the device's buffer limits, or when the device fails. Blocks until the
     /// device is done, so on wasm32 it is always `None` (use [`Gpu::encode_surface_async`]).
+    #[doc(hidden)]
     pub fn encode_surface(&self, surface: &Surface, format: Format, opts: BlockOpts) -> Option<Vec<u8>> {
         #[cfg(all(feature = "gpu", not(target_arch = "wasm32")))]
         {
@@ -173,6 +178,7 @@ impl Gpu {
     }
 
     /// [`Gpu::encode_surface`] without blocking: the readback resolves when the device finishes.
+    #[doc(hidden)]
     pub async fn encode_surface_async(&self, surface: &Surface, format: Format, opts: BlockOpts) -> Option<Vec<u8>> {
         self.encode_surfaces_async(&[surface], format, opts).await?.pop()
     }
@@ -180,6 +186,7 @@ impl Gpu {
     /// [`Gpu::encode_surface`] of several surfaces (a mip chain, say) in one submission with one
     /// readback, so the device is waited on once rather than once per surface. `None` if any one
     /// cannot be encoded.
+    #[doc(hidden)]
     pub fn encode_surfaces(&self, surfaces: &[&Surface], format: Format, opts: BlockOpts) -> Option<Vec<Vec<u8>>> {
         #[cfg(all(feature = "gpu", not(target_arch = "wasm32")))]
         {
@@ -193,6 +200,7 @@ impl Gpu {
     }
 
     /// [`Gpu::encode_surfaces`] without blocking.
+    #[doc(hidden)]
     pub async fn encode_surfaces_async(
         &self,
         surfaces: &[&Surface],
@@ -610,7 +618,7 @@ mod tests {
             return;
         };
         let surf = crate::synth::foliage(16);
-        for format in Format::ALL {
+        for &format in Format::ALL {
             let out = gpu.encode_surface(&surf, format, BlockOpts::from(0u8));
             assert_eq!(out.is_some(), gpu.encodes(format), "{format}");
         }

@@ -24,11 +24,12 @@ use crate::surface::Surface;
 /// What alpha means ([`crate::pipeline::EncodeOptions::alpha`]).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[cfg_attr(feature = "cli", derive(clap::ValueEnum))]
+#[non_exhaustive]
 pub enum AlphaMode {
     /// Transparency for BC3 and BC7 colour textures (sRGB, not normal maps), data otherwise.
     #[default]
     Auto,
-    /// Transparency: the colour under alpha 0 is free (see the module docs).
+    /// Transparency: the colour under alpha 0 is free, and mips weigh colour by alpha.
     Transparency,
     /// An independent channel: every texel's colour is kept and mips average it unweighted.
     Data,

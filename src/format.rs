@@ -1,5 +1,6 @@
 //! Output format dispatch.
 
+use crate::error::Context;
 use crate::surface::Block;
 use crate::{bc1, bc3, bc4, bc6h, bc7, eac, etc, etc1s, uastc};
 
@@ -7,9 +8,10 @@ use crate::{bc1, bc3, bc4, bc6h, bc7, eac, etc, etc1s, uastc};
 const NOT_4X4: &str = "ASTC blocks are not 4x4 texels: encode whole surfaces (pipeline::encode, \
                         astc::encode::encode_surface) and decode with pipeline::decode_blocks";
 
-/// When to use entropy-reduced base encoding ([`BlockOpts::reduce_entropy`]).
+/// When to start BC7 from blocks that compress well rather than from the closest ones ([`crate::EncodeOptions::entropy`]).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[cfg_attr(feature = "cli", derive(clap::ValueEnum))]
+#[non_exhaustive]
 pub enum EntropyMode {
     /// Never: the base encoder minimizes error only.
     Off,
@@ -27,6 +29,7 @@ impl EntropyMode {
     pub const AUTO_MIN_LAMBDA: f32 = 1.0;
 
     /// Whether to reduce entropy for an encode with this RDO λ.
+    #[doc(hidden)]
     pub fn resolve(self, lambda: f32) -> bool {
         match self {
             EntropyMode::Off => false,
@@ -43,11 +46,13 @@ pub const DEFAULT_EFFORT: u8 = 5;
 
 /// The four-level search of the full BC7 encoders (0 fastest, 3 best) used for an effort
 /// level, until those formats get finer tiers.
+#[doc(hidden)]
 pub fn search_level(effort: u8) -> u8 {
     [0, 0, 0, 1, 1, 1, 2, 2, 2, 3][effort.min(MAX_EFFORT) as usize]
 }
 
 /// Per-block encoder settings.
+#[doc(hidden)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct BlockOpts {
     /// 0..=[`MAX_EFFORT`], higher is slower and better. Each format maps it to its own search
@@ -62,7 +67,7 @@ pub struct BlockOpts {
     pub srgb: bool,
     /// ASTC only: encode gray blocks (red = green = blue) as luminance+alpha, CEM 4 and 5: a
     /// normal map stored as `rrrg` (X in red, green and blue, Y in alpha; also UASTC and ETC1S; see
-    /// [`crate::pipeline::EncodeOptions::normal_map`]). Other formats ignore it.
+    /// [`crate::pipeline::NormalLayout::Xy`]). Other formats ignore it.
     pub luma_alpha: bool,
 }
 
@@ -90,6 +95,7 @@ impl From<u8> for BlockOpts {
 
 /// GPU block formats mipple can produce.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 #[cfg_attr(feature = "cli", derive(clap::ValueEnum))]
 pub enum Format {
     /// 4 bpp RGB (opaque albedo, bulk color).
@@ -198,7 +204,8 @@ macro_rules! astc {
 pub(crate) use astc;
 
 impl Format {
-    pub const ALL: [Format; 30] = [
+    /// Every format.
+    pub const ALL: &[Format] = &[
         Format::Bc1,
         Format::Bc3,
         Format::Bc4,
@@ -483,6 +490,7 @@ impl Format {
     ///
     /// BC7 always weights alpha, even for opaque images, so mode 6/7 p-bit choices keep
     /// alpha at exactly 255.
+    #[doc(hidden)]
     pub fn error_weights(self) -> [u32; 4] {
         match self {
             Format::Bc1 => [1, 1, 1, 0],
@@ -500,6 +508,7 @@ impl Format {
     }
 
     /// Channels to score in metrics.
+    #[doc(hidden)]
     pub fn metric_channels(self, has_alpha: bool) -> Vec<usize> {
         match self {
             Format::Bc1 | Format::Bc6h | Format::Bc6hSf16 | Format::Etc2Rgb => vec![0, 1, 2],
@@ -517,6 +526,7 @@ impl Format {
     /// # Panics
     ///
     /// For ASTC ([`Format::is_astc`]), which is encoded a surface at a time.
+    #[doc(hidden)]
     pub fn encode_block(self, px: &Block, w: &[u32; 4], opts: impl Into<BlockOpts>) -> [u8; 16] {
         let opts = opts.into();
         let effort = opts.effort;
@@ -556,6 +566,7 @@ impl Format {
     /// # Panics
     ///
     /// For ASTC ([`Format::is_astc`]), which is decoded a surface at a time.
+    #[doc(hidden)]
     pub fn decode_block(self, raw: &[u8], out: &mut Block) {
         match self {
             Format::Bc1 => bc1::decode(raw, out),
@@ -583,11 +594,12 @@ impl std::fmt::Display for Format {
 }
 
 impl std::str::FromStr for Format {
-    type Err = String;
+    type Err = crate::Error;
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         Format::ALL
-            .into_iter()
+            .iter()
+            .copied()
             .find(|f| f.name().eq_ignore_ascii_case(s))
-            .ok_or_else(|| format!("unknown format '{s}' (expected bc1, bc3, bc4, bc5, bc6h, bc6h-sf16, bc7, etc2-rgb, etc2-rgba, etc2-rgb-a1, eac-r11, eac-rg11, eac-r11-snorm, eac-rg11-snorm, astc-4x4 ... astc-12x12, uastc, etc1s)"))
+            .with_context(|| format!("unknown format '{s}' (expected bc1, bc3, bc4, bc5, bc6h, bc6h-sf16, bc7, etc2-rgb, etc2-rgba, etc2-rgb-a1, eac-r11, eac-rg11, eac-r11-snorm, eac-rg11-snorm, astc-4x4 ... astc-12x12, uastc, etc1s)"))
     }
 }
