@@ -164,11 +164,16 @@ fn delta(s: &Slice, i: usize, codes: usize) -> usize {
     if e >= prev { e - prev } else { e + codes - prev }
 }
 
-/// Picks each 2x2 group's prediction symbol. `cost` gives a symbol's bits and an index
-/// difference's; a symbol equal to the previous group's is nearly free, since runs are coded.
+/// Picks each 2x2 group's prediction symbol: the cheapest sequence for the slice. `cost` gives a
+/// symbol's bits and `delta_cost` an index difference's; a symbol equal to the previous group's is
+/// nearly free, since runs are coded.
 fn predictions(s: &Slice, codes: usize, cost: impl Fn(usize) -> f32, delta_cost: impl Fn(usize) -> f32) -> Vec<u8> {
-    let mut out = Vec::with_capacity(s.nx.div_ceil(2) * s.ny.div_ceil(2));
-    let mut prev = usize::MAX;
+    const REPEAT: f32 = 0.25;
+    let cost: [f32; 256] = std::array::from_fn(cost);
+    // The cheapest way to get to the current group with each symbol, less the cheapest of all.
+    let mut reach = [0f32; 256];
+    // For each group, that cheapest symbol, and which symbols go on from themselves (a bit each).
+    let mut steps: Vec<(u8, [u64; 4])> = Vec::with_capacity(s.nx.div_ceil(2) * s.ny.div_ceil(2));
     for y in (0..s.ny).step_by(2) {
         for x in (0..s.nx).step_by(2) {
             // Blocks past the edge can be given any way.
@@ -186,24 +191,39 @@ fn predictions(s: &Slice, codes: usize, cost: impl Fn(usize) -> f32, delta_cost:
                     };
                 }
             }
-            let mut best = (f32::INFINITY, 0usize);
-            for sym in 0..256usize {
+            let first = steps.is_empty();
+            let mut next = [f32::INFINITY; 256];
+            let mut best = (f32::INFINITY, 0u8);
+            let mut stay = [0u64; 4];
+            for (sym, n) in next.iter_mut().enumerate() {
                 let way = |k: usize| (sym >> (2 * k) & 3) as u8;
                 if (0..4).any(|k| masks[k] >> way(k) & 1 == 0) {
                     continue;
                 }
-                let mut c = if sym == prev { 0.25 } else { cost(sym) };
+                *n = cost[sym];
+                if !first && reach[sym] + REPEAT < cost[sym] {
+                    *n = reach[sym] + REPEAT;
+                    stay[sym / 64] |= 1 << (sym % 64);
+                }
                 for k in 0..4 {
                     if way(k) == DELTA {
-                        c += deltas[k];
+                        *n += deltas[k];
                     }
                 }
-                if c < best.0 {
-                    best = (c, sym);
+                if *n < best.0 {
+                    best = (*n, sym as u8);
                 }
             }
-            prev = best.1;
-            out.push(best.1 as u8);
+            reach = next.map(|c| c - best.0);
+            steps.push((best.1, stay));
+        }
+    }
+    let mut out = vec![0u8; steps.len()];
+    let mut sym = steps.last().map_or(0, |s| s.0);
+    for g in (0..steps.len()).rev() {
+        out[g] = sym;
+        if g > 0 && steps[g].1[sym as usize / 64] >> (sym % 64) & 1 == 0 {
+            sym = steps[g - 1].0;
         }
     }
     out

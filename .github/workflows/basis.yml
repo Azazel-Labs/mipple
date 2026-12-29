@@ -57,7 +57,7 @@ jobs:
       - name: Pictures to verify with
         run: |
           mkdir verify
-          target/release/mipple synth verify --size 256
+          target/release/mipple synth -o verify --size 256
           cp test-images/kodak/kodim{03,23}.png verify/
           venv/bin/python -c "from PIL import Image; Image.open('test-images/kodak/kodim05.png').crop((0, 0, 333, 202)).save('verify/odd_size.png')"
           ls verify
