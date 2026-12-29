@@ -906,7 +906,8 @@ mod tests {
         let p = check(&[plane(16, 16, 200, false, &mut seed)]);
         let dims = [(16, 16)];
         let mut q = p.clone();
-        q.slices[0].truncate(q.slices[0].len() / 2);
+        let half = q.slices[0].len() / 2;
+        q.slices[0].truncate(half);
         assert!(unpack(&q, &dims).is_none());
         // Any byte changed: a different answer or none, but no panic.
         for part in 0..4 {
