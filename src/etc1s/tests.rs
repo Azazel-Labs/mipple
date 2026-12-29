@@ -48,7 +48,7 @@ fn blocks_are_etc1() {
         assert_eq!(out, px);
     }
     // Two different tables, or a color difference, are ETC1 but not ETC1S.
-    assert_eq!(from_etc1(&[0, 0, 0, 0b001_010_10, 0, 0, 0, 0]), None);
+    assert_eq!(from_etc1(&[0, 0, 0, 0b0010_1010, 0, 0, 0, 0]), None);
     assert_eq!(from_etc1(&[1, 0, 0, 2, 0, 0, 0, 0]), None);
 }
 

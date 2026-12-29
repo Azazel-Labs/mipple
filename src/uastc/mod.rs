@@ -275,7 +275,7 @@ impl Uastc {
     /// The stored channel the second plane drives, if the block has two planes.
     #[inline(always)]
     fn second(&self, md: &Mode) -> Option<usize> {
-        md.dual.then(|| if md.comps == 2 { 1 } else { self.ccs as usize })
+        md.dual.then_some(if md.comps == 2 { 1 } else { self.ccs as usize })
     }
 
     /// The same block with every anchor weight's top bit clear, as [`Uastc::pack`] needs: where it

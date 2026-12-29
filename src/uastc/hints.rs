@@ -397,7 +397,7 @@ fn eac(dec: &[u8; 16], src: &[u8; 16], effort: u8) -> u8 {
         // The transcoder writes flat alpha without the hint; the multiplier must not be 0.
         return 1 << 4 | FLAT_TABLE;
     }
-    let reach = if effort >= 5 { 1 } else { 0 };
+    let reach = i32::from(effort >= 5);
     let mut best = (u32::MAX, 0u8);
     for t in 0..16 {
         let base = eac_base(lo, hi, t);
@@ -442,7 +442,7 @@ pub fn etc1_block(u: &Uastc) -> [u8; 8] {
         let c = h.solid_rgb.map(|v| v as i32);
         bases = [c, c];
         let code = CODE[h.solid_sel as usize];
-        sel = (code >> 1) * 0xFFFF_0000 | (code & 1) * 0xFFFF;
+        sel = ((code >> 1) * 0xFFFF_0000) | ((code & 1) * 0xFFFF);
         let mut o = head(bases);
         o[3] = h.etc1_inten[0] << 5 | h.etc1_inten[0] << 2 | (h.etc1_diff as u8) << 1;
         return join(o, sel);
