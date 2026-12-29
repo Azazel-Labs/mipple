@@ -422,6 +422,7 @@ fn main() -> Result<()> {
                 h.level_count,
                 match h.scheme {
                     0 => "none",
+                    1 => "BasisLZ",
                     2 => "zstd",
                     _ => "other",
                 }

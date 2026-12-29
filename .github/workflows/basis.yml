@@ -1,0 +1,72 @@
+# Basis Universal against Binomial's own basisu, built from source on a fresh GitHub-hosted VM: that each loads the
+# other's files to the same pixels, then size against quality on the Kodak images (scripts/compete_basis.py).
+#
+# gh workflow run basis.yml -f efforts=0,5,9
+name: Basis
+on:
+  workflow_dispatch:
+    inputs:
+      efforts:
+        default: "5"
+      images:
+        description: Kodak images (first N of 24)
+        default: "24"
+  push:
+    branches: [basis-universal]
+    paths: [src/**, scripts/compete_basis.py, .github/workflows/basis.yml]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: basis-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  basis:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
+      - run: cargo build --release --locked --bin mipple
+      - uses: actions/cache@v6
+        id: basisu
+        with:
+          path: basisu-src/bin/basisu
+          key: basisu-073eb6a-${{ runner.os }}
+      - name: Build basisu 2.5
+        if: steps.basisu.outputs.cache-hit != 'true'
+        run: |
+          git init -q basisu-src
+          git -C basisu-src fetch -q --depth 1 https://github.com/BinomialLLC/basis_universal 073eb6a0a34a23d77e75e54f41dcd9653a52da83
+          git -C basisu-src checkout -q FETCH_HEAD
+          cmake -S basisu-src -B basisu-build -DCMAKE_BUILD_TYPE=Release -DBASISU_SSE=ON -DBASISU_EXAMPLES=OFF
+          cmake --build basisu-build -j "$(nproc)" --target basisu
+          find basisu-src/bin basisu-build -name basisu -type f
+      - uses: actions/cache@v6
+        with:
+          path: test-images/kodak
+          key: kodak-24
+      - run: bash scripts/fetch-kodak.sh
+      - run: python3 -m venv venv && venv/bin/pip install -q numpy pillow
+      # Pictures with transparency, and one whose sides are not multiples of 4.
+      - name: Pictures to verify with
+        run: |
+          mkdir verify
+          target/release/mipple synth verify --size 256
+          cp test-images/kodak/kodim{03,23}.png verify/
+          venv/bin/python -c "from PIL import Image; Image.open('test-images/kodak/kodim05.png').crop((0, 0, 333, 202)).save('verify/odd_size.png')"
+          ls verify
+      - name: Do both load each other's files?
+        run: |
+          set -o pipefail
+          venv/bin/python scripts/compete_basis.py verify verify --mipple target/release/mipple --basisu basisu-src/bin/basisu | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Size against quality
+        if: always()
+        run: |
+          set -o pipefail
+          venv/bin/python scripts/compete_basis.py bench test-images/kodak --limit "${{ inputs.images || 24 }}" --efforts "${{ inputs.efforts || '5' }}" --mipple target/release/mipple --basisu basisu-src/bin/basisu | tee -a "$GITHUB_STEP_SUMMARY"
