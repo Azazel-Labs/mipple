@@ -1,4 +1,4 @@
-# Basis Universal against Binomial's own basisu, built from source on a fresh GitHub-hosted VM: that each loads the
+# Basis Universal against Binomial's own basisu, built from source on fresh GitHub-hosted VMs: that each loads the
 # other's files to the same pixels, then size against quality on the Kodak images (scripts/compete_basis.py).
 #
 # gh workflow run basis.yml -f efforts=0,5,9
@@ -20,10 +20,15 @@ permissions:
 
 concurrency:
   group: basis-${{ github.ref }}
-  cancel-in-progress: false
+  cancel-in-progress: true
 
 jobs:
   basis:
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [verify, bench]
+    name: ${{ matrix.part }}
     runs-on: ubuntu-26.04
     timeout-minutes: 120
     steps:
@@ -31,6 +36,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:
+          shared-key: basis
           cache-on-failure: true
       - run: cargo build --release --locked --bin mipple
       - uses: actions/cache@v6
@@ -55,6 +61,7 @@ jobs:
       - run: python3 -m venv venv && venv/bin/pip install -q numpy pillow
       # Pictures with transparency, and one whose sides are not multiples of 4.
       - name: Pictures to verify with
+        if: matrix.part == 'verify'
         run: |
           mkdir verify
           target/release/mipple synth -o verify --size 256
@@ -62,16 +69,17 @@ jobs:
           venv/bin/python -c "from PIL import Image; Image.open('test-images/kodak/kodim05.png').crop((0, 0, 333, 202)).save('verify/odd_size.png')"
           ls verify
       - name: Do both load each other's files?
+        if: matrix.part == 'verify'
         run: |
           set -o pipefail
           venv/bin/python scripts/compete_basis.py verify verify --mipple target/release/mipple --basisu basisu-src/bin/basisu | tee -a "$GITHUB_STEP_SUMMARY"
       - name: Rows for bench-results/check-baseline.csv
-        if: ${{ !cancelled() }}
+        if: ${{ matrix.part == 'verify' && !cancelled() }}
         run: |
           target/release/mipple check -f uastc,etc1s --update-baseline --baseline rows.csv
           cat rows.csv
       - name: Size against quality
-        if: ${{ !cancelled() }}
+        if: matrix.part == 'bench'
         run: |
           set -o pipefail
           venv/bin/python scripts/compete_basis.py bench test-images/kodak --limit "${{ inputs.images || 24 }}" --efforts "${{ inputs.efforts || '5' }}" --mipple target/release/mipple --basisu basisu-src/bin/basisu | tee -a "$GITHUB_STEP_SUMMARY"
