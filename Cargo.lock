@@ -655,7 +655,7 @@ dependencies = [
 
 [[package]]
 name = "mipple"
-version = "0.9.104"
+version = "0.9.105"
 dependencies = [
  "anyhow",
  "clap",
