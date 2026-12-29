@@ -1,6 +1,6 @@
 [package]
 name = "mipple"
-version = "0.9.105"
+version = "1.0.0"
 edition = "2024"
 rust-version = "1.90"
 description = "Rate-distortion optimized GPU texture encoder: BC1-BC7, ETC2, ASTC and Basis Universal, with KTX2 + Zstd output"
