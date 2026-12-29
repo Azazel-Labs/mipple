@@ -65,8 +65,13 @@ jobs:
         run: |
           set -o pipefail
           venv/bin/python scripts/compete_basis.py verify verify --mipple target/release/mipple --basisu basisu-src/bin/basisu | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Rows for bench-results/check-baseline.csv
+        if: ${{ !cancelled() }}
+        run: |
+          target/release/mipple check -f uastc,etc1s --update-baseline --baseline rows.csv
+          cat rows.csv
       - name: Size against quality
-        if: always()
+        if: ${{ !cancelled() }}
         run: |
           set -o pipefail
           venv/bin/python scripts/compete_basis.py bench test-images/kodak --limit "${{ inputs.images || 24 }}" --efforts "${{ inputs.efforts || '5' }}" --mipple target/release/mipple --basisu basisu-src/bin/basisu | tee -a "$GITHUB_STEP_SUMMARY"

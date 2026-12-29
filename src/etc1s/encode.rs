@@ -138,42 +138,46 @@ fn row_error(r: &Rows, s: Selectors) -> i32 {
 }
 
 /// A block's best ETC1S encoding on its own: for each table, a few rounds of picking selectors and
-/// solving for the base color.
-fn fit(b: &Src) -> (i32, Endpoint) {
+/// solving for the base color, from the block's mean and, if `thorough`, from both sides of it.
+fn fit(b: &Src, thorough: bool) -> (i32, Endpoint) {
     let mut best = (i32::MAX, Endpoint::default());
+    let starts: &[f32] = if thorough { &[0.0, 0.5, -0.5] } else { &[0.0] };
     for inten in 0..8usize {
         let m = steps(inten);
-        let mut shift = 0f32;
-        let mut last = Endpoint {
-            rgb: [255; 3],
-            inten: 0,
-        };
-        for _ in 0..3 {
-            let e = Endpoint {
-                rgb: b
+        // Base colors tried with this table: the rounds from different starts soon meet.
+        let mut tried = [[255u8; 3]; 9];
+        let mut n = 0;
+        for &start in starts {
+            let mut shift = start * m[3] as f32;
+            for _ in 0..3 {
+                let rgb = b
                     .mean
-                    .map(|v| ((v + shift) * (31.0 / 255.0) + 0.5).clamp(0.0, 31.0) as u8),
-                inten: inten as u8,
-            };
-            if e == last {
-                break;
+                    .map(|v| ((v + shift) * (31.0 / 255.0) + 0.5).clamp(0.0, 31.0) as u8);
+                if tried[..n].contains(&rgb) {
+                    break;
+                }
+                tried[n] = rgb;
+                n += 1;
+                let e = Endpoint {
+                    rgb,
+                    inten: inten as u8,
+                };
+                let t = table(b, e);
+                let err = least(&t);
+                if err < best.0 {
+                    best = (err, e);
+                }
+                // With these selectors, the base is the mean less the mean modifier.
+                let s = best_selectors(&t);
+                shift = -(0..16).map(|i| m[s.get(i)]).sum::<i32>() as f32 / 16.0;
             }
-            last = e;
-            let t = table(b, e);
-            let err = least(&t);
-            if err < best.0 {
-                best = (err, e);
-            }
-            // With these selectors, the base is the mean less the mean modifier.
-            let s = best_selectors(&t);
-            shift = -(0..16).map(|i| m[s.get(i)]).sum::<i32>() as f32 / 16.0;
         }
     }
     best
 }
 
 /// The plane's blocks as the encoder sees them.
-fn sources(blocks: &[Block], row: usize, alpha: bool, p: &RdoParams) -> Vec<Src> {
+fn sources(blocks: &[Block], row: usize, alpha: bool, thorough: bool, p: &RdoParams) -> Vec<Src> {
     // Alpha is one channel, and its plane counts it three times.
     let share = if alpha { 1.0 / 3.0 } else { 1.0 };
     let weigh = if alpha { [0, 0, 0, 1] } else { [1, 1, 1, 0] };
@@ -195,7 +199,7 @@ fn sources(blocks: &[Block], row: usize, alpha: bool, p: &RdoParams) -> Vec<Src>
                 least: 0,
                 own: Endpoint::default(),
             };
-            (b.least, b.own) = fit(&b);
+            (b.least, b.own) = fit(&b, thorough);
             b
         })
         .collect()
@@ -711,15 +715,15 @@ impl State<'_> {
     }
 }
 
-/// The most common of `all`, at most [`MAX_CODES`], and each item's index among them; items left
-/// out get one of them for now.
-fn commonest<T: Copy + Ord + std::hash::Hash>(all: &[T]) -> (Vec<T>, Vec<u16>) {
-    let mut n: HashMap<T, u32> = HashMap::new();
-    for &x in all {
-        *n.entry(x).or_default() += 1;
+/// The values of `all` with the greatest total weight, at most [`MAX_CODES`], and each item's index
+/// among them; items left out get one of them for now.
+fn heaviest<T: Copy + Ord + std::hash::Hash>(all: &[T], weight: impl Fn(usize) -> f32) -> (Vec<T>, Vec<u16>) {
+    let mut n: HashMap<T, f64> = HashMap::new();
+    for (i, &x) in all.iter().enumerate() {
+        *n.entry(x).or_default() += weight(i) as f64;
     }
-    let mut codes: Vec<(u32, T)> = n.into_iter().map(|(x, n)| (n, x)).collect();
-    codes.sort_unstable_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+    let mut codes: Vec<(f64, T)> = n.into_iter().map(|(x, n)| (n, x)).collect();
+    codes.sort_unstable_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
     codes.truncate(MAX_CODES);
     let codes: Vec<T> = codes.into_iter().map(|c| c.1).collect();
     let place: HashMap<T, u16> = codes.iter().copied().zip(0..).collect();
@@ -742,11 +746,11 @@ pub fn encode_levels(levels: &[&Surface], alpha: bool, effort: u8, p: &RdoParams
                 nx,
                 ny: b.len() / nx.max(1),
             });
-            src.extend(sources(b, nx, alpha, p));
+            src.extend(sources(b, nx, alpha, effort >= 5, p));
         }
     }
     let own: Vec<Endpoint> = src.iter().map(|b| b.own).collect();
-    let (endpoints, e) = commonest(&own);
+    let (endpoints, e) = heaviest(&own, |_| 1.0);
     let mut st = State {
         src: &src,
         spans: &spans,
@@ -763,7 +767,11 @@ pub fn encode_levels(levels: &[&Surface], alpha: bool, effort: u8, p: &RdoParams
         st.move_endpoints(|i| picks[i]);
     }
     let picks: Vec<Selectors> = (0..src.len()).into_par_iter().map(|i| free(&st, i)).collect();
-    (st.selectors, st.s) = commonest(&picks);
+    // A pattern's weight: how far apart the colors are that a wrong one would mix up.
+    (st.selectors, st.s) = heaviest(&picks, |i| {
+        let reach = steps(st.endpoints[st.e[i] as usize].inten as usize)[3] as f32;
+        src[i].w * reach * reach
+    });
     for _ in 0..cfg.selector_passes {
         st.assign_selectors();
         st.move_selectors();
@@ -797,7 +805,7 @@ pub fn encode_levels(levels: &[&Surface], alpha: bool, effort: u8, p: &RdoParams
 pub fn encode_block(px: &Block) -> [u8; 16] {
     let p = RdoParams::with_lambda(0.0);
     let one = |alpha: bool| {
-        let b = &sources(std::slice::from_ref(px), 0, alpha, &p)[0];
+        let b = &sources(std::slice::from_ref(px), 0, alpha, true, &p)[0];
         (b.own, best_selectors(&table(b, b.own)))
     };
     let opaque = px.iter().all(|t| t[3] == 255);
