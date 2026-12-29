@@ -590,12 +590,12 @@ fn has_ext(path: &std::path::Path, ext: &str) -> bool {
 }
 
 /// Loads a KTX2, DDS or .astc file, detected by its magic bytes. An .astc file is one level, read
-/// in the decode mode `astc` picks (its header does not record one). ASTC that does not say how it
-/// is laid out is `rrrg` if it is a `normal` map.
+/// in the decode mode `astc` picks (its header does not record one). Nor does it say how a `normal`
+/// map is laid out, so that is taken to be the default, X and Y.
 fn load_encoded(path: &std::path::Path, astc: AstcDecodeArgs, normal: bool) -> Result<mipple::EncodedTexture> {
     let bytes = std::fs::read(path).with_context(|| format!("reading {}", path.display()))?;
     let mut tex = read_encoded(path, &bytes, astc)?;
-    if normal && tex.format.is_astc() && tex.swizzle.is_none() {
+    if normal && has_ext(path, "astc") {
         tex.swizzle = Some(pipeline::NORMAL_SWIZZLE.to_owned());
     }
     Ok(tex)
