@@ -56,9 +56,18 @@ pub(super) trait Shuffle {
     fn under(c: &Chunk, t: &[[u8; 16]; 8], limit: u8) -> u32;
 }
 
-/// For processors without a byte shuffle (x86-64 before SSSE3): one pattern at a time.
+/// For processors without a byte shuffle (x86-64 before SSSE3): one pattern at a time. The tests compare the
+/// others with it.
+#[cfg(any(
+    test,
+    not(any(target_arch = "aarch64", all(target_arch = "wasm32", target_feature = "simd128")))
+))]
 pub(super) struct Portable;
 
+#[cfg(any(
+    test,
+    not(any(target_arch = "aarch64", all(target_arch = "wasm32", target_feature = "simd128")))
+))]
 impl Shuffle for Portable {
     #[inline(always)]
     fn under(c: &Chunk, t: &[[u8; 16]; 8], limit: u8) -> u32 {
