@@ -27,7 +27,7 @@ block, and magenta blocks were re-encoded to share a run of bytes with one. Deta
 the eye are kept as encoded. The loupe shows the decoder's exact pixels and links each block to the
 one it reuses. Regenerate with `python scripts/rdo_anim.py`.
 
-**[Try it in your browser](https://azazel-labs.github.io/Mipple/)**: drop in your own image, move the
+**[Try it in your browser](https://azazel-labs.github.io/mipple/)**: drop in your own image, move the
 quality and size sliders, and zoom in to compare pixels against the source. The encoder runs as
 WebAssembly on your machine; your images never leave the browser.
 

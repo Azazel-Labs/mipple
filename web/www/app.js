@@ -24,7 +24,7 @@ const FORMAT_NOTES = {
   "astc-6x6": "3.56 bits/texel · RGB or RGBA, 6×6 texels per block · smaller than any BC format at some cost in detail",
   "astc-8x8": "2 bits/texel · RGB or RGBA, 8×8 texels per block · for large, soft textures",
   uastc: "8 bits/texel · RGB or RGBA · Basis Universal's quality format: one file that the loader turns into BC7, ASTC or whatever the GPU reads",
-  etc1s: "about 1 bit/texel in the file · RGB or RGBA · Basis Universal's small format, made from shared codebooks: one file for every GPU, at a visible cost in detail",
+  etc1s: "1 to 2 bits/texel in the file · RGB or RGBA · Basis Universal's small format, made from shared codebooks: one file for every GPU, at a visible cost in detail",
 };
 
 // ETC1S trades quality for size on a scale of its own.

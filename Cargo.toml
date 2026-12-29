@@ -3,15 +3,15 @@ name = "mipple"
 version = "0.9.105"
 edition = "2024"
 rust-version = "1.90"
-description = "Rate-distortion optimized GPU texture encoder (BC1/BC3/BC4/BC5/BC6H/BC7) with KTX2 + Zstd output"
+description = "Rate-distortion optimized GPU texture encoder: BC1-BC7, ETC2, ASTC and Basis Universal, with KTX2 + Zstd output"
 readme = "README.md"
 license = "MIT-0"
 repository = "https://github.com/Azazel-Labs/mipple"
-homepage = "https://azazel-labs.github.io/Mipple/"
+homepage = "https://azazel-labs.github.io/mipple/"
 # The crate is the library, CLI and GPU kernels; test images, benchmarks, docs and tooling stay
 # in the repository (crates.io resolves the README's relative links against `repository`).
 include = ["/src/**", "/README.md", "/LICENSE"]
-keywords = ["texture", "compression", "bc7", "ktx2", "rdo"]
+keywords = ["texture", "compression", "bc7", "ktx2", "basis-universal"]
 categories = ["graphics", "compression", "game-development"]
 
 [workspace]
