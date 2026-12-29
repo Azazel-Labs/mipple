@@ -545,32 +545,42 @@ its luma column does not. mipple has the one weighting, equal per channel.
 
 | UASTC | bits per pixel | RGB PSNR | seconds |
 | --- | --- | --- | --- |
-| mipple e5, λ 0 | 7.315 | 44.22 | 0.52 |
-| mipple e5, λ 0.5 | 5.579 | 42.90 | 2.03 |
-| mipple e5, λ 1 | 4.585 | 41.40 | 1.88 |
-| mipple e5, λ 2 | 3.765 | 39.54 | 1.76 |
-| basisu, no RDO | 7.422 | 43.69 | 1.37 |
-| basisu, RDO 0.5 | 6.818 | 42.71 | 3.29 |
-| basisu, RDO 1 | 6.358 | 41.29 | 3.29 |
-| basisu, RDO 2 | 5.913 | 38.80 | 3.31 |
+| mipple e5, λ 0 | 7.315 | 44.22 | 0.72 |
+| mipple e5, λ 0.5 | 5.579 | 42.90 | 2.22 |
+| mipple e5, λ 1 | 4.585 | 41.40 | 2.13 |
+| mipple e5, λ 2 | 3.765 | 39.54 | 2.06 |
+| basisu, no RDO | 7.422 | 43.69 | 1.84 |
+| basisu, RDO 0.5 | 6.818 | 42.71 | 4.55 |
+| basisu, RDO 1 | 6.358 | 41.29 | 4.56 |
+| basisu, RDO 2 | 5.913 | 38.80 | 4.55 |
 
 | ETC1S | bits per pixel | RGB PSNR | seconds |
 | --- | --- | --- | --- |
-| mipple e5, λ 2 | 1.595 | 34.60 | 3.19 |
-| mipple e5, λ 5 (default) | 1.308 | 34.16 | 2.43 |
-| mipple e5, λ 10 | 1.058 | 33.38 | 1.86 |
-| mipple e5, λ 20 | 0.783 | 32.09 | 1.31 |
-| basisu `-linear`, q 192 | 1.611 | 34.17 | 0.50 |
-| basisu `-linear`, q 128 (default) | 1.143 | 32.34 | 0.47 |
-| basisu `-linear`, q 64 | 0.844 | 30.30 | 0.42 |
+| mipple e0, λ 5 | 1.332 | 34.12 | 0.50 |
+| mipple e5, λ 2 | 1.595 | 34.60 | 1.29 |
+| mipple e5, λ 5 (default) | 1.308 | 34.16 | 1.07 |
+| mipple e5, λ 10 | 1.058 | 33.39 | 0.91 |
+| mipple e5, λ 20 | 0.783 | 32.09 | 0.71 |
+| mipple e9, λ 5 | 1.294 | 34.14 | 2.80 |
+| basisu `-linear`, q 192 | 1.611 | 34.17 | 0.62 |
+| basisu `-linear`, q 128 (default) | 1.143 | 32.34 | 0.57 |
+| basisu `-linear`, q 64 | 0.844 | 30.30 | 0.50 |
+| basisu slow `-linear`, q 128 | 1.167 | 32.67 | 3.25 |
 
-mipple's ETC1S is slower: 5 times basisu's usual time at effort 5, about 3 times at effort 0.
+mipple's ETC1S takes about twice basisu's usual time at effort 5, and about the same time at effort 0. Version 0.9.105
+took about 5 and 3 times as long: byte shuffles now search the selector codebook 32 patterns at a time.
 
 `compete_basis.py verify` checks the files themselves. On nine pictures (the synthetic set, two Kodak images and a
 333x202 crop), with mips, basisu loads every UASTC, ETC1S and ASTC 4x4 file mipple writes and transcodes it to BC1,
 BC3, BC7, ETC1, ETC2 and ASTC, and mipple reads basisu's files. ETC1S decodes to the same pixels in both. UASTC does
 too when both decode it as a GPU decodes its sRGB ASTC transcode; basisu's own RGBA output rounds as linear ASTC does
 and can be 1 off, for basisu's files as for mipple's.
+
+Normal maps (`--role normal`) keep X in red, green and blue and Y in alpha, which basisu transcodes to BC5 and EAC RG11
+with X and Y in the right place. On the synthetic rocks, X and Y in basisu's BC5 are 39.3 / 39.7 dB from the source for
+UASTC, 37.1 / 36.8 dB for UASTC at λ 2, and 38.1 / 38.1 dB for ETC1S at λ 1. `--normal-layout xyz` keeps X, Y and Z, for
+glTF loaders; on the demo's cobblestone normal map, an ETC1S file of the same size (37 KB) is then 2.6° off on average
+instead of 1.7°.
 
 ## vs Oodle Texture 2.9.16 (Unreal Engine 5.8)
 

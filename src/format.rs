@@ -17,7 +17,7 @@ pub enum EntropyMode {
     Off,
     /// Always, even without RDO.
     On,
-    /// Only at λ ≥ [`EntropyMode::AUTO_MIN_LAMBDA`], where it wins (see `docs/BENCHMARKS.md`).
+    /// Only at λ ≥ 1, where it wins.
     #[default]
     Auto,
 }
@@ -126,9 +126,9 @@ pub enum Format {
     EacR11,
     /// 8 bpp two channels for mobile, 11-bit (the BC5 analogue: normals).
     EacRg11,
-    /// [`Format::EacR11`] signed (`R11_SNORM`): 8-bit `u` stored as `(2u - 255) / 255`.
+    /// 4 bpp single channel for mobile, signed (`R11_SNORM`): 8-bit `u` stored as `(2u - 255) / 255`.
     EacR11Snorm,
-    /// [`Format::EacRg11`] signed (`R11G11_SNORM`, tangent-space normals): 8-bit `u` stored as
+    /// 8 bpp two channels for mobile, signed (`R11G11_SNORM`, tangent-space normals): 8-bit `u` stored as
     /// `(2u - 255) / 255`.
     EacRg11Snorm,
     /// ASTC LDR with a 4x4 footprint: 8 bpp RGB/RGBA (mobile and Apple GPUs; the BC7 analogue).
@@ -174,11 +174,10 @@ pub enum Format {
     #[cfg_attr(feature = "cli", value(name = "astc-12x12"))]
     Astc12x12,
     /// UASTC LDR 4x4: 8 bpp RGB/RGBA that a Basis Universal loader transcodes to ASTC, BC7, ETC2,
-    /// BC1/BC3 and others ([`crate::uastc`]). KTX2 only.
+    /// BC1/BC3 and others. KTX2 only.
     Uastc,
     /// ETC1S: RGB/RGBA at about 1 bpp or less in the file (BasisLZ), that a Basis Universal loader
-    /// transcodes to a 4 or 8 bpp format of the GPU's ([`crate::etc1s`]). λ sets its size. KTX2
-    /// only.
+    /// transcodes to a 4 or 8 bpp format of the GPU's. λ sets its size. KTX2 only.
     Etc1s,
 }
 

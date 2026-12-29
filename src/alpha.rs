@@ -26,7 +26,7 @@ use crate::surface::Surface;
 #[cfg_attr(feature = "cli", derive(clap::ValueEnum))]
 #[non_exhaustive]
 pub enum AlphaMode {
-    /// Transparency for BC3 and BC7 colour textures (sRGB, not normal maps), data otherwise.
+    /// Transparency for colour textures (sRGB, not normal maps) in formats that keep alpha, data otherwise.
     #[default]
     Auto,
     /// Transparency: the colour under alpha 0 is free, and mips weigh colour by alpha.

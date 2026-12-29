@@ -227,8 +227,8 @@ shows, the options `mipple --help` lists, or their defaults. These can change in
   dependency on the reference encoder: `-f uastc` (8 bpp, high quality, with an RDO pass and Zstd) and `-f etc1s`
   (small files, BasisLZ). At equal PSNR on the 24 Kodak images, the files are 33% (UASTC) and 26% (ETC1S) smaller
   than those of Binomial's `basisu`, 30% and 24% smaller than at its slow settings
-  ([numbers](docs/BENCHMARKS.md#basis-universal-files-uastc-etc1s-vs-basisu)); ETC1S takes about 5 times as long to
-  encode. `scripts/compete_basis.py` checks that each loads the other's files. CPU only; no HDR and no video.
+  ([numbers](docs/BENCHMARKS.md#basis-universal-files-uastc-etc1s-vs-basisu)); ETC1S takes about twice as long to
+  encode by default, and about as long at effort 0. `scripts/compete_basis.py` checks that each loads the other's files. CPU only; no HDR and no video.
 - An RDO pass shared by all formats, with an LZ rate model, smooth-block protection, a per-block error cap,
   and a real-Zstd check that reverts any chunk RDO didn't shrink.
 - A KTX2 writer and reader with a DFD byte-identical to the `ktx2` crate's.
