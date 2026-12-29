@@ -11,9 +11,6 @@ on:
       images:
         description: Kodak images (first N of 24)
         default: "24"
-  push:
-    branches: [basis-universal]
-    paths: [src/**, scripts/compete_basis.py, .github/workflows/basis.yml]
 
 permissions:
   contents: read
@@ -82,4 +79,4 @@ jobs:
         if: matrix.part == 'bench'
         run: |
           set -o pipefail
-          venv/bin/python scripts/compete_basis.py bench test-images/kodak --limit "${{ inputs.images || 4 }}" --efforts "${{ inputs.efforts || '5' }}" --mipple target/release/mipple --basisu basisu-src/bin/basisu | tee -a "$GITHUB_STEP_SUMMARY"
+          venv/bin/python scripts/compete_basis.py bench test-images/kodak --limit "${{ inputs.images }}" --efforts "${{ inputs.efforts }}" --mipple target/release/mipple --basisu basisu-src/bin/basisu | tee -a "$GITHUB_STEP_SUMMARY"
