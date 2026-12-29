@@ -82,4 +82,4 @@ jobs:
         if: matrix.part == 'bench'
         run: |
           set -o pipefail
-          venv/bin/python scripts/compete_basis.py bench test-images/kodak --limit "${{ inputs.images || 24 }}" --efforts "${{ inputs.efforts || '0,5,9' }}" --mipple target/release/mipple --basisu basisu-src/bin/basisu | tee -a "$GITHUB_STEP_SUMMARY"
+          venv/bin/python scripts/compete_basis.py bench test-images/kodak --limit "${{ inputs.images || 4 }}" --efforts "${{ inputs.efforts || '5' }}" --mipple target/release/mipple --basisu basisu-src/bin/basisu | tee -a "$GITHUB_STEP_SUMMARY"

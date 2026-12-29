@@ -224,7 +224,7 @@ impl Default for RdoParams {
 }
 
 /// ETC1S's default λ: its codebooks are what makes it small, and at λ 0 they hold as many codes
-/// as fit. On the Kodak images 5 gives files about as large as basisu's own default does, 1.8 dB better.
+/// as fit. On the Kodak images 5 gives 34.2 dB at 1.31 bits per pixel; basisu's own default, 32.3 dB at 1.14.
 pub const ETC1S_DEFAULT_LAMBDA: f32 = 5.0;
 
 impl RdoParams {

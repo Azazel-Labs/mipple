@@ -3,9 +3,9 @@
 
 verify  Does basisu load mipple's files, and does mipple load basisu's? Each encoder writes UASTC and ETC1S KTX2
         files with every mip; `basisu -unpack` decodes them, and every pixel of every level must equal what `mipple
-        decode` makes of the same file. For ETC1S that is basisu's RGBA output; for UASTC its ASTC output, whose sRGB
-        decoding mipple follows, as GPUs do, while basisu's own RGBA output rounds the linear way and may be 1 off
-        (its own files included). basisu also transcodes them to each GPU format, and the PSNR of its
+        decode` makes of the same file. For ETC1S that is basisu's RGBA output. For UASTC it is basisu's ASTC file, decoded
+        as sRGB like GPUs do and like mipple decodes UASTC; basisu's own RGBA output rounds the linear way, so it may
+        be 1 off (for its own files too). basisu also transcodes them to each GPU format, and the PSNR of its
         BC7, ASTC, BC1/BC3 and ETC1/ETC2 results is reported beside the RGBA one. Fails on any difference.
 bench   Whole KTX2 file size against RGB and luma PSNR over the images, top level only, for a sweep of each encoder's
         rate setting, and the Bjøntegaard delta rate of the two curves. basisu runs at its usual effort, and slower
@@ -107,8 +107,10 @@ def verify(a, tmp):
                         if np.abs(x - y).max() > 1:
                             raise RuntimeError(f"level {n}: RGBA32 is more than 1 off")
                         level_n = f"level_{n}_" if len(rgba) > 1 else ""
-                        (p,) = d.glob(f"*_unpacked_rgba_ASTC_LDR_4X4_RGBA_{level_n}face_0_*.png")
-                        x = pixels(p)[: y.shape[0], : y.shape[1]]
+                        (p,) = d.glob(f"*_unpacked_ASTC_LDR_4X4_RGBA_{level_n}face_0_*.astc")
+                        theirs = d / f"theirs{n}.png"
+                        run([a.mipple, "decode", p, "-o", theirs])
+                        x = pixels(theirs)[: y.shape[0], : y.shape[1]]
                     diff = np.abs(x - y)
                     worst, off = max(worst, int(diff.max())), off + int((diff.max(axis=2) > 0).sum())
                 same = "yes" if worst == 0 else f"**NO**: {off} pixels, by up to {worst}"

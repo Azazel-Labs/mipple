@@ -524,6 +524,54 @@ Exploration on those four images (not in the committed rows):
 **bc7g** is not released (checked 2026-11-16; see [research/bc7f-bc7g.md](research/bc7f-bc7g.md)). **NVTT 3**
 is a proprietary download behind an NVIDIA developer login, so it is not automated.
 
+## Basis Universal files (UASTC, ETC1S) vs basisu
+
+mipple's own Basis Universal output (`-f uastc`, `-f etc1s`) against the same formats from Binomial's `basisu`
+(basis_universal 073eb6a, SSE on): the 24 Kodak images, top level only. Bits per pixel are the whole KTX2 file's,
+Zstd level 19 for UASTC in both; PSNR is of the UASTC or ETC1S texels, averaged over the images. Measured on a
+GitHub-hosted Linux VM with 4 logical CPUs, two images at a time; seconds are the whole process, per image.
+
+Bits at equal quality (BD-rate; negative means mipple's files are smaller):
+
+| mipple | UASTC, RGB PSNR | UASTC, luma PSNR | UASTC, RGB, basisu slow | ETC1S, RGB PSNR | ETC1S, luma PSNR | ETC1S, RGB, basisu slow |
+| --- | --- | --- | --- | --- | --- | --- |
+| effort 0 | −30.4% | −33.9% | −29.1% | −24.1% | −19.9% | −21.7% |
+| effort 5 (default) | **−32.9%** | **−33.2%** | **−29.9%** | **−26.5%** | **−22.2%** | **−24.1%** |
+| effort 9 | −32.8% | −33.0% | −29.9% | −27.4% | −23.2% | −25.1% |
+
+basisu ran with `-uastc_level 2` and `-comp_level 2`; "slow" is `-uastc_level 3 -uastc_rdo_d 65536` and
+`-comp_level 5`. Its ETC1S weighs channels perceptually unless given `-linear`, so its RGB columns use `-linear` and
+its luma column does not. mipple has the one weighting, equal per channel.
+
+| UASTC | bits per pixel | RGB PSNR | seconds |
+| --- | --- | --- | --- |
+| mipple e5, λ 0 | 7.315 | 44.22 | 0.52 |
+| mipple e5, λ 0.5 | 5.579 | 42.90 | 2.03 |
+| mipple e5, λ 1 | 4.585 | 41.40 | 1.88 |
+| mipple e5, λ 2 | 3.765 | 39.54 | 1.76 |
+| basisu, no RDO | 7.422 | 43.69 | 1.37 |
+| basisu, RDO 0.5 | 6.818 | 42.71 | 3.29 |
+| basisu, RDO 1 | 6.358 | 41.29 | 3.29 |
+| basisu, RDO 2 | 5.913 | 38.80 | 3.31 |
+
+| ETC1S | bits per pixel | RGB PSNR | seconds |
+| --- | --- | --- | --- |
+| mipple e5, λ 2 | 1.595 | 34.60 | 3.19 |
+| mipple e5, λ 5 (default) | 1.308 | 34.16 | 2.43 |
+| mipple e5, λ 10 | 1.058 | 33.38 | 1.86 |
+| mipple e5, λ 20 | 0.783 | 32.09 | 1.31 |
+| basisu `-linear`, q 192 | 1.611 | 34.17 | 0.50 |
+| basisu `-linear`, q 128 (default) | 1.143 | 32.34 | 0.47 |
+| basisu `-linear`, q 64 | 0.844 | 30.30 | 0.42 |
+
+mipple's ETC1S is slower: 5 times basisu's usual time at effort 5, about 3 times at effort 0.
+
+`compete_basis.py verify` checks the files themselves. On nine pictures (the synthetic set, two Kodak images and a
+333x202 crop), with mips, basisu loads every UASTC, ETC1S and ASTC 4x4 file mipple writes and transcodes it to BC1,
+BC3, BC7, ETC1, ETC2 and ASTC, and mipple reads basisu's files. ETC1S decodes to the same pixels in both. UASTC does
+too when both decode it as a GPU decodes its sRGB ASTC transcode; basisu's own RGBA output rounds as linear ASTC does
+and can be 1 off, for basisu's files as for mipple's.
+
 ## vs Oodle Texture 2.9.16 (Unreal Engine 5.8)
 
 Oodle Texture is closed source, so `scripts/ue_oodle/run_ue_oodle.py`
@@ -1485,6 +1533,14 @@ python3 scripts/compete.py --corpus test-images/kodak --out bench-results/compet
     --threads 1 --cpu-time --interleave --repeat 2 --affinity 0x4 --only "mipple e5 λ,basis" \
     --mipple target/release/mipple --basisu /path/to/basis_universal/bin/basisu \
     --mipple-lambdas 0,0.25,0.5,1,2,4,8,16 --basisu-xubc7-args "-xubc7_num_stripes 1"
+```
+
+The Basis Universal file comparison runs on GitHub (`.github/workflows/basis.yml`), or by hand:
+
+```sh
+python3 scripts/compete_basis.py verify PICTURES --mipple target/release/mipple --basisu /path/to/basisu
+python3 scripts/compete_basis.py bench test-images/kodak --efforts 0,5,9 \
+    --mipple target/release/mipple --basisu /path/to/basisu
 ```
 
 Building bc7enc_rdo with recent GCC needs `-DCMAKE_CXX_FLAGS="-include cstdint"`; add `-DSUPPORT_BC7E=TRUE`
