@@ -2,12 +2,15 @@
 """Basis Universal: mipple vs Binomial's basisu, in two parts.
 
 verify  Does basisu load mipple's files, and does mipple load basisu's? Each encoder writes UASTC and ETC1S KTX2
-        files with every mip; `basisu -unpack` decodes them to RGBA, and every pixel of every level must equal what
-        `mipple decode` makes of the same file. basisu also transcodes them to each GPU format, and the PSNR of its
+        files with every mip; `basisu -unpack` decodes them, and every pixel of every level must equal what `mipple
+        decode` makes of the same file. For ETC1S that is basisu's RGBA output; for UASTC its ASTC output, whose sRGB
+        decoding mipple follows, as GPUs do, while basisu's own RGBA output rounds the linear way and may be 1 off
+        (its own files included). basisu also transcodes them to each GPU format, and the PSNR of its
         BC7, ASTC, BC1/BC3 and ETC1/ETC2 results is reported beside the RGBA one. Fails on any difference.
 bench   Whole KTX2 file size against RGB and luma PSNR over the images, top level only, for a sweep of each encoder's
-        rate setting, and the Bjøntegaard delta rate of the two curves. basisu runs with its default weights
-        (perceptual: best luma) and with -linear (equal weights: best RGB PSNR), each compared on what it aims for.
+        rate setting, and the Bjøntegaard delta rate of the two curves. basisu runs at its usual effort, and slower
+        ("slow": UASTC level 3 and a 64 KiB RDO dictionary; ETC1S -comp_level 5). Its ETC1S weights are perceptual by
+        default (best luma) and equal with -linear (best RGB PSNR): each is compared on what it aims for.
 
 Needs Pillow and numpy.
 
@@ -93,12 +96,19 @@ def verify(a, tmp):
                 if not rgba:
                     raise RuntimeError("basisu wrote no RGBA32 pictures: " + ", ".join(p.name for p in d.iterdir()))
                 worst, off = 0, 0
+                uastc = "uastc" in label
                 for n, p in sorted(rgba.items()):
                     ours = d / f"ours{n}.png"
                     run([a.mipple, "decode", f, "-o", ours, "--level", n])
                     x, y = pixels(p), pixels(ours)
                     if x.shape != y.shape:
                         raise RuntimeError(f"level {n}: {x.shape} vs {y.shape}")
+                    if uastc:
+                        if np.abs(x - y).max() > 1:
+                            raise RuntimeError(f"level {n}: RGBA32 is more than 1 off")
+                        level_n = f"level_{n}_" if len(rgba) > 1 else ""
+                        (p,) = d.glob(f"*_unpacked_rgba_ASTC_LDR_4X4_RGBA_{level_n}face_0_*.png")
+                        x = pixels(p)[: y.shape[0], : y.shape[1]]
                     diff = np.abs(x - y)
                     worst, off = max(worst, int(diff.max())), off + int((diff.max(axis=2) > 0).sum())
                 same = "yes" if worst == 0 else f"**NO**: {off} pixels, by up to {worst}"
@@ -134,14 +144,16 @@ def bench(a, tmp):
         for lam in a.etc1s_lambdas.split(","):
             sets.append(("ETC1S", f"mipple e{e}", f"λ{lam}", lambda i, o, e=e, lam=lam: [
                 a.mipple, "encode", i, "-o", o, "-f", "etc1s", "-e", e, "-l", lam, "--no-mips"]))
-    for name, extra in (("basisu", []), ("basisu -linear", ["-linear"])):
+    for name, slow in (("basisu", ["-uastc_level", "2"]), ("basisu slow", ["-uastc_level", "3", "-uastc_rdo_d", "65536"])):
         for rdo in a.uastc_rdo.split(","):
             r = [] if float(rdo) == 0 else ["-uastc_rdo_l", rdo, "-uastc_rdo_m"]
-            sets.append(("UASTC", name, f"rdo {rdo}", lambda i, o, r=r, x=extra: [
-                a.basisu, "-uastc", "-uastc_level", "2", "-ktx2_zstandard_level", "19", *r, *x, "-file", i, "-output_file", o]))
+            sets.append(("UASTC", name, f"rdo {rdo}", lambda i, o, r=r, x=slow: [
+                a.basisu, "-uastc", "-ktx2_zstandard_level", "19", *x, *r, "-file", i, "-output_file", o]))
+    for name, extra in (("basisu", ["-comp_level", "2"]), ("basisu -linear", ["-comp_level", "2", "-linear"]),
+                        ("basisu slow -linear", ["-comp_level", "5", "-linear"])):
         for q in a.etc1s_q.split(","):
             sets.append(("ETC1S", name, f"q{q}", lambda i, o, q=q, x=extra: [
-                a.basisu, "-q", q, "-comp_level", a.comp_level, *x, "-file", i, "-output_file", o]))
+                a.basisu, "-q", q, *x, "-file", i, "-output_file", o]))
     imgs = images_of(a.images)[: a.limit or None]
 
     def one(job):
@@ -175,7 +187,9 @@ def bench(a, tmp):
             return [(v[0], v[col]) for k, v in mean.items() if k[0] == fam and k[1] == enc]
 
         for e in efforts:
-            for ref, col, what in (("basisu -linear", 1, "RGB"), ("basisu", 2, "luma")):
+            refs = {"UASTC": [("basisu", 1, "RGB"), ("basisu", 2, "luma"), ("basisu slow", 1, "RGB")],
+                    "ETC1S": [("basisu -linear", 1, "RGB"), ("basisu", 2, "luma"), ("basisu slow -linear", 1, "RGB")]}
+            for ref, col, what in refs[fam]:
                 d = bd_rate(curve(ref, col), curve(f"mipple e{e}", col))
                 print(f"- mipple e{e} vs {ref}, {what} PSNR: "
                       + ("no common range" if d is None else f"{d:+.1f}% bits at equal quality"))
@@ -192,10 +206,9 @@ def main():
     ap.add_argument("--limit", type=int, default=0, help="bench: first N images only")
     ap.add_argument("--efforts", default="5")
     ap.add_argument("--uastc-lambdas", default="0,0.5,1,2,4")
-    ap.add_argument("--etc1s-lambdas", default="0.5,1,2,3,5,10,20,40")
+    ap.add_argument("--etc1s-lambdas", default="0.5,2,3,5,10,20,40")
     ap.add_argument("--uastc-rdo", default="0,0.5,1,2,4")
     ap.add_argument("--etc1s-q", default="16,64,128,192,255")
-    ap.add_argument("--comp-level", default="2")
     ap.add_argument("--jobs", type=int, default=max(1, (os.cpu_count() or 2) // 2))
     a = ap.parse_args()
     a.mipple, a.basisu = a.mipple.resolve(), a.basisu.resolve()
