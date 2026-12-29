@@ -127,11 +127,13 @@ When a change is meant to move the numbers, run the check, read the table, and i
 wanted, re-run with `--update-baseline` and commit the new CSV with the change. CI runs `mipple check` on Linux.
 
 Tell `encode` what the texture holds with `--role albedo|normal|mask` (default albedo). `normal` (or `--normal`)
-is linear with renormalized mips, and for `-f bc5` / `eac-rg11` / ASTC the RDO weighs each block by how far its
+is linear with renormalized mips, and for `-f bc5` / `eac-rg11` / ASTC / `uastc` / `etc1s` the RDO weighs each block by how far its
 X/Y error moves the rebuilt unit normal (−1.2% BD-rate on lit PSNR for BC5; `--normal-weight`, see
-[BENCHMARKS](docs/BENCHMARKS.md#normal-map-rdo---role-normal)). ASTC normal maps hold X in RGB and Y in alpha
-(`rrrg`, luminance+alpha endpoints, the layout of astcenc `-normal`): the shader reads X/Y from `.ga` and rebuilds
-Z, and KTX2 files carry `KTXswizzle` `ga01` for loaders that map them to `.rg`. `decode --normal` writes the
+[BENCHMARKS](docs/BENCHMARKS.md#normal-map-rdo---role-normal)). ASTC, UASTC and ETC1S normal maps hold X in RGB
+and Y in alpha (`rrrg`, the layout of astcenc `-normal` and `toktx --normal_mode`): the shader reads X/Y from `.ga` and
+rebuilds Z. ASTC files carry `KTXswizzle` `ga01` for loaders that map them to `.rg`, and a Basis Universal loader makes
+BC5 or EAC RG11 of them. Loaders that expect X, Y and Z, such as glTF's in three.js and Babylon.js, need
+`--normal-layout xyz`. `decode --normal` writes the
 rebuilt XYZ. `mask` is linear with alpha as data (`-f bc4` for one channel). Albedo is sRGB where the format
 has an sRGB variant; `--linear` / `--srgb` override any role.
 
@@ -147,7 +149,7 @@ Open the folder and accept the recommended extensions (rust-analyzer, CodeLLDB, 
 
 | Command | What it does |
 | --- | --- |
-| `encode IN -o OUT.ktx2\|OUT.dds\|OUT.astc [-f bc7] [-e 0-9] [-l λ] [--entropy off\|on\|auto] [--role albedo\|normal\|mask] [--no-mips] [--alpha auto\|transparency\|data] [--alpha-cutoff C] [--zstd N]` | Encode with mips, optional RDO (ASTC: a light pass by default, `-l 0` for none); KTX2 (Zstd level N, 0 = raw), DDS or `.astc` (one level) by extension (ETC2/EAC, `uastc`, `etc1s`: KTX2 only; ASTC: KTX2 or `.astc`). `etc1s` ignores `--zstd`; its `-l` sets the file size (default 5) |
+| `encode IN -o OUT.ktx2\|OUT.dds\|OUT.astc [-f bc7] [-e 0-9] [-l λ] [--entropy off\|on\|auto] [--role albedo\|normal\|mask] [--normal-layout xy\|xyz] [--no-mips] [--alpha auto\|transparency\|data] [--alpha-cutoff C] [--zstd N]` | Encode with mips, optional RDO (ASTC: a light pass by default, `-l 0` for none); KTX2 (Zstd level N, 0 = raw), DDS or `.astc` (one level) by extension (ETC2/EAC, `uastc`, `etc1s`: KTX2 only; ASTC: KTX2 or `.astc`). `etc1s` ignores `--zstd`; its `-l` sets the file size (default 5) |
 | `decode IN.ktx2\|IN.dds\|IN.astc -o OUT.png [--level N] [--normal] [--astc-linear]` | Decode one mip level (a `.astc` file records no sRGB flag: it decodes as sRGB unless `--astc-linear`) |
 | `info IN.ktx2\|IN.astc` | Header, per-level offsets and sizes, key/value data |
 | `compare A B [--normal]` | PSNR (RGB, per channel, luma), SSIM, normal angular error |

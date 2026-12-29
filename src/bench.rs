@@ -5,7 +5,7 @@
 
 use crate::format::{BlockOpts, EntropyMode, Format};
 use crate::metrics;
-use crate::pipeline::{EncodedTexture, astc_normal_swizzle, decode_blocks, flatten, rdo_bases};
+use crate::pipeline::{EncodedTexture, decode_blocks, decode_level, flatten, rdo_bases, swizzle_normals};
 use crate::rdo::{self, RdoParams, RdoStats};
 use crate::surface::Surface;
 use anyhow::{Context, Result};
@@ -137,10 +137,10 @@ fn packed_sizes(
     ))
 }
 
-/// (PSNR over stored channels, SSIM, normal angular error) for a decoded image.
-pub fn quality(format: Format, source: &Surface, dec: &Surface, normal: bool) -> (f64, f64, Option<f64>) {
-    // An ASTC normal map keeps X and Y only ([`decode_blocks`] puts them back in red and green).
-    let xy = normal && format.is_astc();
+/// (PSNR over stored channels, SSIM, normal angular error) for a decoded image. `xy` says that it is
+/// a normal map of which `format`, which has four channels, keeps only X and Y
+/// ([`crate::pipeline::NormalLayout::Xy`]); [`decode_blocks`] puts them back in red and green.
+pub fn quality(format: Format, source: &Surface, dec: &Surface, normal: bool, xy: bool) -> (f64, f64, Option<f64>) {
     let channels = if xy {
         vec![0, 1]
     } else {
@@ -199,8 +199,8 @@ pub fn score(
         source.height
     );
     let data = &tex.levels[0].data;
-    let dec = decode_blocks(tex.format, data, tex.width, tex.height, tex.srgb, normal);
-    let (psnr, ssim, normal_deg) = quality(tex.format, source, &dec, normal);
+    let dec = decode_level(tex, 0, normal);
+    let (psnr, ssim, normal_deg) = quality(tex.format, source, &dec, normal, normal && tex.is_xy());
     let size = (tex.width, tex.height);
     let (zstd_bytes, deflate_bytes) = packed_sizes(tex.format, data, size, zstd_level, deflate_level)?;
     let texels = tex.width as f64 * tex.height as f64;
@@ -279,9 +279,9 @@ pub fn run_images(
             let mut base_used = [false; 4];
             // The decode mode ASTC encodes for (other formats ignore it).
             let srgb = format.default_srgb() && !normal;
-            // An ASTC normal map is encoded in the `rrrg` layout `mipple encode` stores.
-            let la = normal && format.is_astc();
-            let swizzled = la.then(|| astc_normal_swizzle(surface));
+            // These formats' normal maps are encoded in the `rrrg` layout `mipple encode` stores.
+            let la = normal && (format.is_astc() || format.is_basis());
+            let swizzled = la.then(|| swizzle_normals(surface));
             let enc_surface = swizzled.as_ref().unwrap_or(surface);
             let swizzled_src = swizzled.as_ref().map(Surface::blocks);
             let enc_src = swizzled_src.as_ref().unwrap_or(&src);
@@ -320,8 +320,8 @@ pub fn run_images(
                 };
                 let t1 = Instant::now();
                 let (stats, data) = if format == Format::Etc1s {
-                    let alpha = surface.has_alpha();
-                    let data = crate::etc1s::encode::encode_levels(&[surface], alpha, cfg.effort, &params);
+                    let alpha = la || surface.has_alpha();
+                    let data = crate::etc1s::encode::encode_levels(&[enc_surface], alpha, cfg.effort, &params);
                     let stats = RdoStats {
                         blocks: src.len(),
                         ..Default::default()
@@ -332,7 +332,7 @@ pub fn run_images(
                     let stats = crate::astc::encode::rdo::optimize(format, enc_surface, srgb, &mut data, &params);
                     (stats, data)
                 } else if params.enabled() {
-                    let stats = rdo::optimize_with_alt(format, &src, &mut blocks, alts, &w, &params);
+                    let stats = rdo::optimize_with_alt(format, enc_src, &mut blocks, alts, &w, &params);
                     (stats, flatten(format, &blocks))
                 } else {
                     let stats = RdoStats {
@@ -345,7 +345,7 @@ pub fn run_images(
                 let size = (surface.width, surface.height);
                 let (zstd_bytes, deflate_bytes) = packed_sizes(format, &data, size, cfg.zstd_level, cfg.deflate_level)?;
                 let dec = decode_blocks(format, &data, surface.width, surface.height, srgb, normal);
-                let (psnr, ssim, normal_deg) = quality(format, surface, &dec, normal);
+                let (psnr, ssim, normal_deg) = quality(format, surface, &dec, normal, la);
                 let lit_db = normal.then(|| metrics::normal_lit_psnr(surface, &dec));
                 let row = BenchRow {
                     hash: fnv1a(&data),

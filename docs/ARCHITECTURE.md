@@ -184,6 +184,14 @@ result without loss: the endpoint codebook in whichever of two orders codes smal
 colors that neighbor each other in the image next to each other), and the prediction symbols picked by the
 Huffman codes' real lengths.
 
+Nearly all of its time goes to the two searches, "which endpoint" and "which selectors", through thousands of codes for
+every block. Both rule codes out by a lower bound before looking at them. For endpoints it is the distance of the
+block's mean from the code's color, less what the modifiers can make up, plus the block's own spread of chroma, which
+no modifier can follow; 16 codes that pass get their exact error at once, from the block's 16 gray levels. For
+selectors (`etc1s/scan.rs`) each pair of texels gets a table of its 16 possible errors, rounded down to a byte, and
+byte shuffles look up 32 patterns at a time, as product-quantization searches do. Neither misses a better code, but
+for endpoints whose colors are clamped to 0 or 255, where the bound can be slightly too high.
+
 In memory (`EncodedTexture`, `bench`) an ETC1S block takes 16 bytes, a color and an alpha ETC1 block; `ktx2.rs` packs
 those to BasisLZ and back. Sizes reported for it are BasisLZ's.
 
@@ -324,7 +332,7 @@ lower bound on `J` stays valid. SSIM gains from it first-order and RGB RMSE lose
 it took BC7's BD-rate against XUBC7 at equal SSIM from +16.2% to +12.9%, for 1.082× / 1.064× the time at the
 same λ 1 / 10 (cloud A/B).
 
-**Normal maps (`--role normal`).** BC5, EAC RG11 and ASTC scale each block's distortion by how far its X/Y
+**Normal maps (`--role normal`).** BC5, EAC RG11, ASTC, UASTC and ETC1S scale each block's distortion by how far its X/Y
 errors move the rebuilt unit normal (`normal_factor`, weight 4), the error lit shading sees: lit-PSNR BD-rate
 −1.2% for BC5, −0.35% to −0.83% for ASTC (Poly Haven normal maps).
 
@@ -399,7 +407,12 @@ first. Supercompressed files use scheme 2 (Zstandard, one frame per level) and a
 
 Basis Universal textures have vkFormat 0: only the DFD's color model (UASTC, ETC1S) names them. ETC1S files use
 scheme 1 (BasisLZ), whose codebooks and Huffman tables are the file's global data and whose levels have no
-uncompressed length.
+uncompressed length. Their DFD also says what the channels hold (`BasisChannels`), which loaders pick a GPU format by.
+
+**Normal maps in ASTC, UASTC and ETC1S** (`NormalLayout`): by default X in red, green and blue and Y in alpha, so that
+the two share no endpoints. ASTC files say so in `KTXswizzle`. UASTC and ETC1S files say it in the DFD's channels (RRRG,
+or RRR and GGG), and leave the key out: a transcoder makes BC5 or EAC RG11 of red and alpha, where the swizzle would be
+wrong. `--normal-layout xyz` stores X, Y and Z as an ordinary picture, which glTF's KHR_texture_basisu requires.
 
 ## How correctness is checked
 

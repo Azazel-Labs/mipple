@@ -45,6 +45,6 @@ pub mod synth;
 pub mod uastc;
 
 pub use format::{BlockOpts, EntropyMode, Format};
-pub use pipeline::{EncodeOptions, EncodedTexture, GpuMode, Level, Role};
+pub use pipeline::{EncodeOptions, EncodedTexture, GpuMode, Level, NormalLayout, Role};
 pub use rdo::RdoParams;
 pub use surface::{Block, Rgba, Surface};

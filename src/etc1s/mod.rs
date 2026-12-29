@@ -15,6 +15,7 @@
 pub mod bits;
 pub mod codec;
 pub mod encode;
+mod scan;
 
 use crate::etc::MODIFIERS;
 use crate::surface::Block;
@@ -140,9 +141,9 @@ pub fn decode(raw: &[u8], out: &mut Block) {
 }
 
 /// The planes of a texture's levels, largest first: (blocks across, down, raw blocks) each. Color
-/// planes, and alpha planes unless every block of every level is [`OPAQUE`]. `None` if a block is
-/// not ETC1S.
-pub fn planes(levels: &[(usize, usize, &[u8])]) -> Option<(Vec<Plane>, Option<Vec<Plane>>)> {
+/// planes, and alpha planes unless every block of every level is [`OPAQUE`] (and `keep_alpha` is
+/// off). `None` if a block is not ETC1S.
+pub fn planes(levels: &[(usize, usize, &[u8])], keep_alpha: bool) -> Option<(Vec<Plane>, Option<Vec<Plane>>)> {
     let mut color = Vec::with_capacity(levels.len());
     let mut alpha = Vec::with_capacity(levels.len());
     let mut opaque = true;
@@ -157,13 +158,13 @@ pub fn planes(levels: &[(usize, usize, &[u8])]) -> Option<(Vec<Plane>, Option<Ve
         color.push(Plane { nx, ny, blocks: c });
         alpha.push(Plane { nx, ny, blocks: a });
     }
-    Some((color, (!opaque).then_some(alpha)))
+    Some((color, (keep_alpha || !opaque).then_some(alpha)))
 }
 
 /// Bytes a texture's levels, as [`planes`] takes them, come to as BasisLZ. `None` if they are not
 /// ETC1S blocks, or too many different ones.
 pub fn packed_len(levels: &[(usize, usize, &[u8])]) -> Option<usize> {
-    let (mut all, alpha) = planes(levels)?;
+    let (mut all, alpha) = planes(levels, false)?;
     all.extend(alpha.into_iter().flatten());
     Some(codec::pack(&all)?.len())
 }

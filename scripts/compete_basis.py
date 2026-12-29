@@ -6,7 +6,9 @@ verify  Does basisu load mipple's files, and does mipple load basisu's? Each enc
         decode` makes of the same file. For ETC1S that is basisu's RGBA output. For UASTC it is basisu's ASTC file, decoded
         as sRGB like GPUs do and like mipple decodes UASTC; basisu's own RGBA output rounds the linear way, so it may
         be 1 off (for its own files too). basisu also transcodes them to each GPU format, and the PSNR of its
-        BC7, ASTC, BC1/BC3 and ETC1/ETC2 results is reported beside the RGBA one. Fails on any difference.
+        BC7, ASTC, BC1/BC3 and ETC1/ETC2 results is reported beside the RGBA one. A normal map (a picture named
+        "normal...") is also stored as X in RGB and Y in alpha, and basisu's BC5 and EAC RG11 of it must hold X and Y.
+        Fails on any difference.
 bench   Whole KTX2 file size against RGB and luma PSNR over the images, top level only, for a sweep of each encoder's
         rate setting, and the Bjøntegaard delta rate of the two curves. basisu runs at its usual effort, and slower
         ("slow": UASTC level 3 and a 64 KiB RDO dictionary; ETC1S -comp_level 5). Its ETC1S weights are perceptual by
@@ -78,13 +80,19 @@ def verify(a, tmp):
         ("basisu uastc", lambda i, o: [a.basisu, "-uastc", "-mipmap", "-file", i, "-output_file", o]),
         ("basisu etc1s", lambda i, o: [a.basisu, "-mipmap", "-file", i, "-output_file", o]),
     ]
+    normals = [
+        ("mipple uastc, X and Y", lambda i, o: [a.mipple, "encode", i, "-o", o, "-f", "uastc", "--role", "normal"]),
+        ("mipple uastc λ2, X and Y", lambda i, o: [a.mipple, "encode", i, "-o", o, "-f", "uastc", "--role", "normal", "-l", "2"]),
+        ("mipple etc1s λ1, X and Y", lambda i, o: [a.mipple, "encode", i, "-o", o, "-f", "etc1s", "--role", "normal", "-l", "1"]),
+    ]
     bad = 0
+    xy_rows = []
     shown = ["RGBA32", "BC7_RGBA", "ASTC_LDR_4X4_RGBA", "BC1_RGB", "BC3_RGBA", "ETC1_RGB", "ETC2_RGBA"]
     print(f"| image | file | levels | same pixels | {' | '.join(s.split('_RGB')[0] for s in shown)} |")
     print("|---" * (4 + len(shown)) + "|")
     for img in images_of(a.images):
         src = pixels(img)
-        for k, (label, cmd) in enumerate(files):
+        for k, (label, cmd) in enumerate(files + (normals if img.stem.startswith("normal") else [])):
             d = tmp / f"{img.stem}-{k}"
             d.mkdir()
             f = d / "t.ktx2"
@@ -115,6 +123,18 @@ def verify(a, tmp):
                     worst, off = max(worst, int(diff.max())), off + int((diff.max(axis=2) > 0).sum())
                 same = "yes" if worst == 0 else f"**NO**: {off} pixels, by up to {worst}"
                 bad += worst > 0
+                if "X and Y" in label:
+                    # As a loader hands them to a shader: X in red, Y in green.
+                    xy = []
+                    for s in ("BC5_RG", "ETC2_EAC_RG11"):
+                        p = [q for q in d.glob(f"*_unpacked_*_{s}_*.png") if "_level_0_" in q.name]
+                        if len(p) != 1:
+                            raise RuntimeError(f"{len(p)} pictures of {s}")
+                        y = pixels(p[0])[: src.shape[0], : src.shape[1]]
+                        xy.append(psnr(src, y, slice(0, 2)))
+                    xy_rows.append(f"| {img.stem} | {label} | {' | '.join(f'{v:.2f}' for v in xy)} |")
+                    if min(xy) < 25:
+                        raise RuntimeError(f"BC5 and EAC RG11 do not hold X and Y: {xy} dB")
                 cells = []
                 for s in shown:
                     kind = "rgb" if s.endswith("_RGB") else "rgba"
@@ -132,6 +152,9 @@ def verify(a, tmp):
                 bad += 1
                 print(f"| {img.stem} | {label} | | **FAILED** | {' | ' * (len(shown) - 1)} |", flush=True)
                 print(f"\n{img.stem}, {label}: {e}\n", file=sys.stderr, flush=True)
+    if xy_rows:
+        print("\n| image | file | X and Y in BC5 | in EAC RG11 |\n|---|---|---|---|")
+        print("\n".join(xy_rows))
     print(f"\n{'All files load, to the same pixels.' if not bad else f'{bad} files FAILED.'}")
     return bad == 0
 

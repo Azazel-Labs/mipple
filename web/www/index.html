@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>mipple: texture encoder in the browser</title>
-  <meta name="description" content="Try mipple, a rate-distortion optimized BC1/BC3/BC4/BC5/BC7, ETC2 and ASTC texture encoder with KTX2 + Zstd output, compiled to WebAssembly. Drop an image, move the sliders, compare pixels.">
+  <meta name="description" content="Try mipple, a rate-distortion optimized BC1/BC3/BC4/BC5/BC7, ETC2, ASTC and Basis Universal texture encoder with KTX2 + Zstd output, compiled to WebAssembly. Drop an image, move the sliders, compare pixels.">
   <meta name="color-scheme" content="light dark">
   <link rel="icon" href="icon.svg" type="image/svg+xml">
   <link rel="stylesheet" href="style.css">
@@ -28,7 +28,7 @@
     </div>
     <p class="lede">
       mipple is a GPU texture encoder written in Rust: BC1, BC3, BC4, BC5 and BC7 with
-      <strong>rate-distortion optimization</strong>, plus ETC2 and ASTC for mobile, written to KTX2 with Zstd. RDO nudges each block toward
+      <strong>rate-distortion optimization</strong>, plus ETC2 and ASTC for mobile and Basis Universal for the web, written to KTX2 with Zstd. RDO nudges each block toward
       bytes Zstd already saw, trading a little error for a smaller file. This page runs the real encoder,
       compiled to WebAssembly, on your machine. Pick a sample or drop your own image, move the sliders, and zoom
       in to see the blocks.
@@ -106,6 +106,8 @@
             <button type="button" data-format="astc-4x4" aria-pressed="false" title="ASTC 4x4">ASTC 4</button>
             <button type="button" data-format="astc-6x6" aria-pressed="false" title="ASTC 6x6">ASTC 6</button>
             <button type="button" data-format="astc-8x8" aria-pressed="false" title="ASTC 8x8">ASTC 8</button>
+            <button type="button" data-format="uastc" aria-pressed="false" title="Basis Universal UASTC">UASTC</button>
+            <button type="button" data-format="etc1s" aria-pressed="false" title="Basis Universal ETC1S">ETC1S</button>
           </div>
           <p class="note" id="format-note"></p>
         </div>

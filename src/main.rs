@@ -5,7 +5,7 @@ use clap::{Args, Parser, Subcommand};
 use mipple::bench::{self, BenchConfig};
 use mipple::gpu::Gpu;
 use mipple::hdr::{self, HdrSurface};
-use mipple::pipeline::{self, EncodeOptions, Role};
+use mipple::pipeline::{self, EncodeOptions, NormalLayout, Role};
 use mipple::{EntropyMode, Format, RdoParams, Surface, astc, dds, ktx2, metrics, synth};
 use std::path::PathBuf;
 use std::time::Instant;
@@ -35,9 +35,9 @@ enum Cmd {
         /// Mip level to decode.
         #[arg(long, default_value_t = 0)]
         level: usize,
-        /// Normal map: reconstruct Z (blue) for BC5, and for ASTC read the `rrrg` layout of
-        /// `--role normal` and astcenc's `-normal` (X from green, Y from alpha) back to X and Y in red
-        /// and green with Z in blue.
+        /// Normal map: reconstruct Z (blue) for BC5, and for ASTC, UASTC and ETC1S read the `rrrg`
+        /// layout of `--role normal` and astcenc's `-normal` (X from green, Y from alpha) back to X and
+        /// Y in red and green with Z in blue.
         #[arg(long)]
         normal: bool,
         #[command(flatten)]
@@ -175,7 +175,7 @@ struct RdoArgs {
     /// ... but always allow this RMS error per channel.
     #[arg(long, default_value_t = 3.0)]
     min_rms: f32,
-    /// Normal maps stored as X and Y (BC5, EAC RG11, ASTC): how strongly each block's error is weighted by
+    /// Normal maps stored as X and Y (BC5, EAC RG11, ASTC, UASTC, ETC1S): how strongly each block's error is weighted by
     /// how far it moves the reconstructed unit normal (1 = first-order normal error, 0 = plain XY
     /// error).
     #[arg(long, default_value_t = 4.0)]
@@ -245,6 +245,11 @@ struct EncodeArgs {
     /// and --srgb override the role's color space.
     #[arg(long, value_enum, default_value_t = Role::Albedo)]
     role: Role,
+    /// What ASTC, UASTC and ETC1S store of a normal map. xy: X in red, green and blue and Y in alpha,
+    /// for a shader that works out Z, which is much closer to the source; xyz: all three as they are,
+    /// for loaders that expect that, such as glTF's (three.js, Babylon.js).
+    #[arg(long, value_enum, default_value_t = NormalLayout::Xy)]
+    normal_layout: NormalLayout,
     /// Same as --role normal.
     #[arg(long, conflicts_with = "role")]
     normal: bool,
@@ -367,7 +372,7 @@ fn main() -> Result<()> {
             normal,
             astc,
         } => {
-            let tex = load_encoded(&input, astc)?;
+            let tex = load_encoded(&input, astc, normal)?;
             if level >= tex.levels.len() {
                 bail!("level {level} out of range (file has {})", tex.levels.len());
             }
@@ -477,7 +482,7 @@ fn main() -> Result<()> {
             csv,
             astc,
         } => {
-            let tex = load_encoded(&encoded, astc)?;
+            let tex = load_encoded(&encoded, astc, normal)?;
             if tex.format.is_bc6h() {
                 return score_hdr(&source, &encoded, &tex, zstd_level, deflate_level, label, secs, csv);
             }
@@ -585,13 +590,22 @@ fn has_ext(path: &std::path::Path, ext: &str) -> bool {
 }
 
 /// Loads a KTX2, DDS or .astc file, detected by its magic bytes. An .astc file is one level, read
-/// in the decode mode `astc` picks (its header does not record one).
-fn load_encoded(path: &std::path::Path, astc: AstcDecodeArgs) -> Result<mipple::EncodedTexture> {
+/// in the decode mode `astc` picks (its header does not record one). ASTC that does not say how it
+/// is laid out is `rrrg` if it is a `normal` map.
+fn load_encoded(path: &std::path::Path, astc: AstcDecodeArgs, normal: bool) -> Result<mipple::EncodedTexture> {
     let bytes = std::fs::read(path).with_context(|| format!("reading {}", path.display()))?;
+    let mut tex = read_encoded(path, &bytes, astc)?;
+    if normal && tex.format.is_astc() && tex.swizzle.is_none() {
+        tex.swizzle = Some(pipeline::NORMAL_SWIZZLE.to_owned());
+    }
+    Ok(tex)
+}
+
+fn read_encoded(path: &std::path::Path, bytes: &[u8], astc: AstcDecodeArgs) -> Result<mipple::EncodedTexture> {
     if bytes.starts_with(b"DDS ") {
-        dds::read(&bytes)
+        dds::read(bytes)
     } else if bytes.starts_with(&ASTC_MAGIC) {
-        let f = astc::file::read(&bytes)?;
+        let f = astc::file::read(bytes)?;
         let Some(format) = astc_format(f.bw, f.bh) else {
             bail!(
                 "{}: ASTC {}x{} blocks are not a 2D LDR footprint",
@@ -613,7 +627,7 @@ fn load_encoded(path: &std::path::Path, astc: AstcDecodeArgs) -> Result<mipple::
             swizzle: None,
         })
     } else {
-        ktx2::read(&bytes)
+        ktx2::read(bytes)
     }
 }
 
@@ -811,6 +825,7 @@ fn encode(a: EncodeArgs) -> Result<()> {
     opts.entropy = a.entropy;
     let role = if a.normal { Role::Normal } else { a.role };
     opts = opts.with_role(role);
+    opts.normal_layout = a.normal_layout;
     if a.linear {
         opts.srgb = false;
     } else if a.srgb {
@@ -921,7 +936,7 @@ fn write_encoded(
 
     let raw: usize = tex.levels.iter().map(|l| l.data.len()).sum();
     let dec = pipeline::decode_level(tex, 0, opts.normal_map);
-    // An ASTC normal map keeps only X and Y (decoded back to red and green, Z reconstructed).
+    // Such a normal map keeps only X and Y (decoded back to red and green, Z reconstructed).
     let channels = if opts.block_opts().luma_alpha {
         vec![0, 1]
     } else {

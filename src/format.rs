@@ -61,7 +61,7 @@ pub struct BlockOpts {
     /// it.
     pub srgb: bool,
     /// ASTC only: encode gray blocks (red = green = blue) as luminance+alpha, CEM 4 and 5: a
-    /// normal map stored as `rrrg` (X in red, green and blue, Y in alpha; see
+    /// normal map stored as `rrrg` (X in red, green and blue, Y in alpha; also UASTC and ETC1S; see
     /// [`crate::pipeline::EncodeOptions::normal_map`]). Other formats ignore it.
     pub luma_alpha: bool,
 }
@@ -544,7 +544,7 @@ impl Format {
                     out[c * 8..c * 8 + 8].copy_from_slice(&eac::encode_kind(&bc4::channel(px, c), kind, effort));
                 }
             }
-            Format::Uastc => out = uastc::encode_block(px, effort),
+            Format::Uastc => out = uastc::encode_block(px, effort, opts.luma_alpha),
             Format::Etc1s => out = etc1s::encode::encode_block(px),
             astc!() => panic!("{self}: {NOT_4X4}"),
         }

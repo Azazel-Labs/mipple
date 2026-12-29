@@ -18,7 +18,11 @@ use crate::bc7::partition::residuals_of;
 use crate::fit::{V4, ls_endpoints, pca_endpoints};
 use crate::surface::{Block, Surface, block_sse};
 
-const W: [u32; 4] = [1; 4];
+/// Each channel's weight in the error. A normal map's (`xy`) X is there three times and its Y once,
+/// in alpha, which makes up for it.
+pub(super) const fn weights(xy: bool) -> [u32; 4] {
+    if xy { [1, 1, 1, 3] } else { [1; 4] }
+}
 
 /// How hard to search.
 #[derive(Clone, Copy, Debug)]
@@ -37,9 +41,11 @@ struct Cfg {
     finalists: usize,
     /// A one-subset fit with at most this squared error ends the search.
     enough: u32,
+    /// Whether the texture is a normal map with X in RGB and Y in alpha.
+    xy: bool,
 }
 
-const fn cfg(effort: u8) -> Cfg {
+const fn cfg(effort: u8, xy: bool) -> Cfg {
     let (rounds, descent, tops, planes, rare, finalists, enough) = match effort {
         0 => (1, 0, [0, 0, 0, 0, 0], 0, false, 1, 0),
         1 => (1, 1, [1, 0, 0, 0, 1], 0, false, 1, 48),
@@ -60,6 +66,7 @@ const fn cfg(effort: u8) -> Cfg {
         rare,
         finalists,
         enough,
+        xy,
     }
 }
 
@@ -70,7 +77,7 @@ struct Points {
     /// By channel, then point.
     v: [[i32; 16]; 4],
     f: [V4; 16],
-    /// Each channel's error weight: 3 for luminance, 1 otherwise.
+    /// Each channel's error weight: 3 for luminance and a normal map's Y, 1 otherwise.
     weight: [i32; 4],
 }
 
@@ -338,9 +345,14 @@ fn try_mode(px: &Block, mode: u8, pattern: u8, ccs: u8, cfg: &Cfg, best: &mut Be
     for s in 0..md.subsets() {
         for (pl, (src, dst, n)) in planes.iter().enumerate().take(count) {
             let mut pts = Points::new(px, p, s, &src[..*n]);
-            if md.comps == 2 && pl == 0 {
-                // Luminance stands for three channels.
-                pts = pts.weighted([3, 1, 1, 1]);
+            if cfg.xy || (md.comps == 2 && pl == 0) {
+                let w = weights(cfg.xy);
+                pts = pts.weighted(std::array::from_fn(|k| match src[k] {
+                    _ if k >= *n => 1,
+                    // Luminance stands for three channels.
+                    0 if md.comps == 2 => 3,
+                    c => w[c] as i32,
+                }));
             }
             let l = fit_line(&pts, md, cfg);
             err += l.err;
@@ -377,7 +389,7 @@ fn rank(px: &Block, kind: Patterns, dims: usize, levels: u32, top: usize) -> Vec
                         }
                     })
                     .collect();
-                while v.len() % 8 != 0 {
+                while !v.len().is_multiple_of(8) {
                     v.push(v[v.len() - 1]);
                 }
                 v
@@ -425,11 +437,11 @@ fn plane_order(px: &Block, alpha: bool) -> [u8; 4] {
 
 /// The block's fields, hints included.
 #[inline(always)]
-fn encode_fields(px: &Block, effort: u8) -> Uastc {
+fn encode_fields(px: &Block, effort: u8, xy: bool) -> Uastc {
     if px.iter().all(|p| *p == px[0]) {
         return Uastc::solid(px[0]);
     }
-    let cfg = cfg(effort);
+    let cfg = cfg(effort, xy);
     let mut best = Best {
         list: Vec::with_capacity(cfg.finalists + 1),
         cap: cfg.finalists,
@@ -494,7 +506,7 @@ fn encode_fields(px: &Block, effort: u8) -> Uastc {
             .min_by_key(|&i| {
                 let (e, u) = &best.list[i];
                 crate::bc7::decode_block(&u.to_bc7(), &mut dec);
-                *e as u64 + block_sse(px, &dec, &W)
+                *e as u64 + block_sse(px, &dec, &weights(xy))
             })
             .unwrap_or(0)
     } else {
@@ -506,14 +518,16 @@ fn encode_fields(px: &Block, effort: u8) -> Uastc {
     u
 }
 
-/// Encodes one block.
-pub fn encode_block(px: &Block, effort: u8) -> [u8; 16] {
-    encode_fields(px, effort).pack()
+/// Encodes one block. `xy` says it is of a normal map with X in red, green and blue and Y in alpha,
+/// whose errors count alike.
+pub fn encode_block(px: &Block, effort: u8, xy: bool) -> [u8; 16] {
+    encode_fields(px, effort, xy).pack()
 }
 
 /// Re-fits the endpoints of `u` to `px`, its mode, pattern and weights kept: the fields and the
-/// squared error, or `None` for a [`SOLID`] block.
-pub(super) fn refit(u: &Uastc, px: &Block) -> Option<(Uastc, u32)> {
+/// squared error by [`weights`], or `None` for a [`SOLID`] block.
+#[inline(always)]
+pub(super) fn refit(u: &Uastc, px: &Block, xy: bool) -> Option<(Uastc, u32)> {
     if u.mode == SOLID {
         return None;
     }
@@ -552,7 +566,11 @@ pub(super) fn refit(u: &Uastc, px: &Block) -> Option<(Uastc, u32)> {
             (l.lo[0], l.hi[0]) = (near(a[0]), near(b[0]));
             descend(&pts, &mut l, r, wt);
             let (x, y) = (r.value[l.lo[0] as usize] as u32, r.value[l.hi[0] as usize] as u32);
-            pts.weight[0] = if md.comps == 2 && k == 0 { 3 } else { 1 };
+            pts.weight[0] = if md.comps == 2 && k == 0 {
+                3
+            } else {
+                weights(xy)[c] as i32
+            };
             for j in 0..pts.n {
                 let d = pts.v[0][j] - lerp(x, y, wt[l.w[j] as usize] as u32) as i32;
                 err += (d * d * pts.weight[0]) as u32;
@@ -563,15 +581,16 @@ pub(super) fn refit(u: &Uastc, px: &Block) -> Option<(Uastc, u32)> {
         }
     }
     if md.comps == 3 {
-        err += px.iter().map(|t| (255 - t[3] as u32).pow(2)).sum::<u32>();
+        err += px.iter().map(|t| (255 - t[3] as u32).pow(2)).sum::<u32>() * weights(xy)[3];
     }
     Some((o, err))
 }
 
 /// Re-picks the weights of `u` for `px`, its mode, pattern and endpoints kept: the fields and the
-/// squared error, or `None` where an anchor would need a weight that cannot be stored, or for a
+/// squared error by [`weights`], or `None` where an anchor would need a weight that cannot be stored, or for a
 /// [`SOLID`] block.
-pub(super) fn reweight(u: &Uastc, ends: &[[[u8; 4]; 2]; 3], px: &Block) -> Option<(Uastc, u32)> {
+#[inline(always)]
+pub(super) fn reweight(u: &Uastc, ends: &[[[u8; 4]; 2]; 3], px: &Block, xy: bool) -> Option<(Uastc, u32)> {
     if u.mode == SOLID {
         return None;
     }
@@ -585,8 +604,8 @@ pub(super) fn reweight(u: &Uastc, ends: &[[[u8; 4]; 2]; 3], px: &Block) -> Optio
     // Which channels each plane drives.
     let ccs = if md.dual { u.ccs as usize } else { 4 };
     let drives: [[i32; 4]; 2] = [
-        std::array::from_fn(|c| (c != ccs) as i32),
-        std::array::from_fn(|c| (c == ccs) as i32),
+        std::array::from_fn(|c| if c == ccs { 0 } else { weights(xy)[c] as i32 }),
+        std::array::from_fn(|c| if c == ccs { weights(xy)[c] as i32 } else { 0 }),
     ];
     let mut pal = [[[0i32; 4]; 32]; 3];
     for (s, pal) in pal.iter_mut().enumerate().take(md.subsets()) {
@@ -621,23 +640,23 @@ pub(super) fn reweight(u: &Uastc, ends: &[[[u8; 4]; 2]; 3], px: &Block) -> Optio
 }
 
 #[inline(always)]
-fn encode_span(surface: &Surface, first: usize, out: &mut [u8], effort: u8) {
+fn encode_span(surface: &Surface, first: usize, out: &mut [u8], effort: u8, xy: bool) {
     let bw = surface.blocks_x() as usize;
     for (k, o) in out.as_chunks_mut::<16>().0.iter_mut().enumerate() {
         let i = first + k;
         let px = surface.read_block((i % bw) as u32, (i / bw) as u32);
-        *o = encode_fields(&px, effort).pack();
+        *o = encode_fields(&px, effort, xy).pack();
     }
 }
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
-fn encode_span_avx2(surface: &Surface, first: usize, out: &mut [u8], effort: u8) {
-    encode_span(surface, first, out, effort);
+fn encode_span_avx2(surface: &Surface, first: usize, out: &mut [u8], effort: u8, xy: bool) {
+    encode_span(surface, first, out, effort, xy);
 }
 
-/// Encodes a whole surface; returns raw 16-byte blocks in raster order.
-pub fn encode_surface(surface: &Surface, effort: u8) -> Vec<u8> {
+/// Encodes a whole surface; returns raw 16-byte blocks in raster order. `xy` as in [`encode_block`].
+pub fn encode_surface(surface: &Surface, effort: u8, xy: bool) -> Vec<u8> {
     use rayon::prelude::*;
     const SPAN: usize = 128;
     let mut out = vec![0u8; surface.block_count() * 16];
@@ -645,8 +664,8 @@ pub fn encode_surface(surface: &Surface, effort: u8) -> Vec<u8> {
     out.par_chunks_mut(SPAN * 16).enumerate().for_each(|(ci, o)| match lvl {
         #[cfg(target_arch = "x86_64")]
         // SAFETY: `level()` returns Avx2 only when the CPU reports AVX2 and FMA.
-        crate::simd::Level::Avx2 => unsafe { encode_span_avx2(surface, ci * SPAN, o, effort) },
-        _ => encode_span(surface, ci * SPAN, o, effort),
+        crate::simd::Level::Avx2 => unsafe { encode_span_avx2(surface, ci * SPAN, o, effort, xy) },
+        _ => encode_span(surface, ci * SPAN, o, effort, xy),
     });
     out
 }

@@ -56,9 +56,22 @@ fn color_model(format: Format) -> u8 {
     }
 }
 
-/// Builds the Data Format Descriptor (including the leading dfdTotalSize field). `alpha` says
-/// whether any texel is not opaque, which only the Basis Universal formats' descriptors record.
-pub fn build_dfd(format: Format, srgb: bool, alpha: bool, supercompressed: bool) -> Vec<u8> {
+/// What a Basis Universal texture's channels hold, which loaders pick a GPU format by and only
+/// these formats' descriptors record.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum BasisChannels {
+    /// Opaque color.
+    #[default]
+    Rgb,
+    Rgba,
+    /// Two independent channels, the first in red, green and blue and the second in alpha: a normal
+    /// map's X and Y ([`crate::pipeline::NormalLayout::Xy`]).
+    Rrrg,
+}
+
+/// Builds the Data Format Descriptor (including the leading dfdTotalSize field). Only UASTC and
+/// ETC1S heed `channels`.
+pub fn build_dfd(format: Format, srgb: bool, channels: BasisChannels, supercompressed: bool) -> Vec<u8> {
     // (bitOffset, bitLength - 1, channelType)
     let samples: &[(u16, u8, u8)] = match format {
         Format::Bc1 => &[(0, 63, 0)],
@@ -87,12 +100,18 @@ pub fn build_dfd(format: Format, srgb: bool, alpha: bool, supercompressed: bool)
         Format::EacRg11Snorm => &[(0, 63, 0x40), (64, 63, 1 | 0x40)],
         // KHR_DF_CHANNEL_ASTC_DATA; LDR, so not float.
         crate::format::astc!() => &[(0, 127, 0)],
-        // KHR_DF_CHANNEL_UASTC_RGBA and _RGB: loaders pick a target with or without alpha by it.
-        Format::Uastc if alpha => &[(0, 127, 3)],
-        Format::Uastc => &[(0, 127, 0)],
-        // KHR_DF_CHANNEL_ETC1S_RGB, and _AAA in blocks of their own.
-        Format::Etc1s if alpha => &[(0, 63, 0), (64, 63, 15)],
-        Format::Etc1s => &[(0, 63, 0)],
+        // KHR_DF_CHANNEL_UASTC_RGB, _RGBA and _RRRG.
+        Format::Uastc => match channels {
+            BasisChannels::Rgb => &[(0, 127, 0)],
+            BasisChannels::Rgba => &[(0, 127, 3)],
+            BasisChannels::Rrrg => &[(0, 127, UASTC_RRRG)],
+        },
+        // KHR_DF_CHANNEL_ETC1S_RGB, and _AAA in blocks of their own; or _RRR and _GGG.
+        Format::Etc1s => match channels {
+            BasisChannels::Rgb => &[(0, 63, 0)],
+            BasisChannels::Rgba => &[(0, 63, 0), (64, 63, 15)],
+            BasisChannels::Rrrg => &[(0, 63, ETC1S_RRR), (64, 63, ETC1S_GGG)],
+        },
     };
     let block_size = 24 + 16 * samples.len();
     let mut v = Vec::with_capacity(4 + block_size);
@@ -101,7 +120,9 @@ pub fn build_dfd(format: Format, srgb: bool, alpha: bool, supercompressed: bool)
     v.extend_from_slice(&2u16.to_le_bytes()); // versionNumber
     v.extend_from_slice(&u16::try_from(block_size).expect("DFD block is small").to_le_bytes());
     v.push(color_model(format));
-    v.push(1); // colorPrimaries = BT709
+    // colorPrimaries: BT709, or unspecified for Basis Universal's data that is not color, as
+    // glTF's KHR_texture_basisu asks.
+    v.push((!format.is_basis() || srgb) as u8);
     v.push(if srgb { 2 } else { 1 }); // transferFunction: sRGB or linear
     v.push(0); // flags: straight alpha
     // texelBlockDimension, stored minus one: 4x4, or the ASTC footprint.
@@ -136,6 +157,12 @@ pub fn build_dfd(format: Format, srgb: bool, alpha: bool, supercompressed: bool)
     }
     v
 }
+
+/// `KHR_DF_CHANNEL_UASTC_RRRG`, `KHR_DF_CHANNEL_ETC1S_RRR` and `_GGG`: two channels that are not
+/// color.
+const UASTC_RRRG: u8 = 5;
+const ETC1S_RRR: u8 = 3;
+const ETC1S_GGG: u8 = 4;
 
 fn push_kv(out: &mut Vec<u8>, key: &str, value: &str) {
     let len = key.len() + 1 + value.len() + 1;
@@ -230,14 +257,26 @@ pub fn write(
         .collect::<Result<_>>()?;
 
     let n = tex.levels.len();
-    let alpha = match &lz {
+    let has_alpha = || match &lz {
         Some(lz) => lz.alpha,
         None => tex.format == Format::Uastc && tex.levels.iter().any(|l| crate::uastc::has_alpha(&l.data)),
     };
-    let dfd = build_dfd(tex.format, tex.srgb, alpha, supercompressed);
+    // For Basis Universal the channels say what `KTXswizzle` says for the rest (which glTF does not
+    // allow, and which would be wrong once a loader has made BC5 of them).
+    let rrrg = tex.format.is_basis() && tex.is_xy();
+    let channels = if rrrg {
+        BasisChannels::Rrrg
+    } else if has_alpha() {
+        BasisChannels::Rgba
+    } else {
+        BasisChannels::Rgb
+    };
+    let dfd = build_dfd(tex.format, tex.srgb, channels, supercompressed);
     let mut kvd = Vec::new();
     // Keys must be sorted by their byte values.
-    if let Some(s) = &tex.swizzle {
+    if let Some(s) = &tex.swizzle
+        && !rrrg
+    {
         push_kv(&mut kvd, "KTXswizzle", s);
     }
     push_kv(&mut kvd, "KTXwriter", &format!("mipple v{}", env!("CARGO_PKG_VERSION")));
@@ -332,7 +371,7 @@ fn pack_basis_lz(tex: &EncodedTexture) -> Result<BasisLz> {
     for (li, (nx, ny, data)) in levels.iter().enumerate() {
         ensure!(data.len() == nx * ny * 16, "level {li} has {} bytes", data.len());
     }
-    let (mut planes, alpha) = crate::etc1s::planes(&levels).context("a block is not ETC1S")?;
+    let (mut planes, alpha) = crate::etc1s::planes(&levels, tex.is_xy()).context("a block is not ETC1S")?;
     let has_alpha = alpha.is_some();
     planes.extend(alpha.into_iter().flatten());
     let p = crate::etc1s::codec::pack(&planes).with_context(|| {
@@ -465,6 +504,9 @@ pub struct Header {
     /// The data format descriptor's color model and transfer function (0 and 0 without one).
     pub color_model: u8,
     pub transfer: u8,
+    /// How many samples the descriptor has, and the channel of the first (0 without one).
+    pub samples: u32,
+    pub channel: u8,
     /// (byte offset, byte length, uncompressed length) per level.
     pub levels: Vec<(u64, u64, u64)>,
     pub key_values: Vec<(String, String)>,
@@ -479,6 +521,16 @@ impl Header {
             (0, MODEL_UASTC) => Some((Format::Uastc, srgb)),
             (0, MODEL_ETC1S) => Some((Format::Etc1s, srgb)),
             (vk, _) => Format::from_vk(vk),
+        }
+    }
+
+    /// Whether this is a Basis Universal texture with [`BasisChannels::Rrrg`].
+    pub fn is_rrrg(&self) -> bool {
+        match self.format() {
+            Some((Format::Uastc, _)) => self.channel == UASTC_RRRG,
+            // Alone, it is one gray channel.
+            Some((Format::Etc1s, _)) => self.channel == ETC1S_RRR && self.samples > 1,
+            _ => false,
         }
     }
 
@@ -517,6 +569,13 @@ pub fn read_header(bytes: &[u8]) -> Result<Header> {
     } else {
         (0, 0)
     };
+    // Samples of 16 bytes follow the block's 24, the channel (and its flags) in the fourth.
+    let samples = u32_at(52).saturating_sub(28) / 16;
+    let channel = if samples > 0 {
+        bytes.get(model_at.saturating_add(19)).map_or(0, |b| b & 15)
+    } else {
+        0
+    };
     let (kvd_off, kvd_len) = (u32_at(56) as usize, u32_at(60) as usize);
     let mut key_values = Vec::new();
     if kvd_len > 0 {
@@ -551,6 +610,8 @@ pub fn read_header(bytes: &[u8]) -> Result<Header> {
         global: (u64_at(64), u64_at(72)),
         color_model,
         transfer,
+        samples,
+        channel,
         levels,
         key_values,
     })
@@ -582,7 +643,8 @@ pub fn read(bytes: &[u8]) -> Result<EncodedTexture> {
         .key_values
         .iter()
         .find(|(k, _)| k == "KTXswizzle")
-        .map(|(_, v)| v.clone());
+        .map(|(_, v)| v.clone())
+        .or_else(|| h.is_rrrg().then(|| crate::pipeline::NORMAL_SWIZZLE.to_owned()));
     if format == Format::Etc1s {
         return Ok(EncodedTexture {
             format,

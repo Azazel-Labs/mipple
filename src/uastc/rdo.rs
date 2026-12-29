@@ -13,13 +13,12 @@
 //! ([`Hints::error`]), and replaced otherwise.
 
 use super::Uastc;
-use super::encode::{refit, reweight};
+use super::encode::{refit, reweight, weights};
 use super::hints::Hints;
 use super::tables::SOLID;
 use crate::rdo::{BlockSet, LzModel, LzState, RdoParams, RdoStats, bit_budget};
 use crate::surface::{Block, Rgba, block_sse};
 
-const W: [u32; 4] = [1; 4];
 /// Earlier blocks tried for their heads and weights unless `--refine-back` says.
 pub(crate) const REFINE_BACK: usize = 64;
 /// Borrowed hints may leave this many times the ETC error of the block's own, ...
@@ -73,7 +72,26 @@ pub(crate) fn optimize_chunk(
     p: &RdoParams,
     smooth: Option<&[f32]>,
 ) -> RdoStats {
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2,fma")]
+    fn avx2(src: &[Block], blocks: &mut [[u8; 16]], p: &RdoParams, smooth: Option<&[f32]>) -> RdoStats {
+        walk(src, blocks, p, smooth)
+    }
+    match crate::simd::level() {
+        #[cfg(target_arch = "x86_64")]
+        // SAFETY: `level()` returns Avx2 only when the CPU reports AVX2 and FMA.
+        crate::simd::Level::Avx2 => unsafe { avx2(src, blocks, p, smooth) },
+        _ => walk(src, blocks, p, smooth),
+    }
+}
+
+#[inline(always)]
+fn walk(src: &[Block], blocks: &mut [[u8; 16]], p: &RdoParams, smooth: Option<&[f32]>) -> RdoStats {
     let format = crate::format::Format::Uastc;
+    let xy = p.normal_map;
+    let w = weights(xy);
+    // A normal map's X and Y count once each, as in the formats that store nothing else.
+    let share = if xy { 1.0 / 3.0 } else { 1.0 };
     let count = blocks.len();
     let window = p.window_for(format);
     let max_back = p.max_back_for(format).min(window / 16);
@@ -98,9 +116,15 @@ pub(crate) fn optimize_chunk(
         let base = blocks[i];
         let mut dec: Block = [[0; 4]; 16];
         super::decode(&base, &mut dec);
-        let base_err = block_sse(px, &dec, &W);
-        let factor = smooth.map_or_else(|| crate::rdo::smooth_factor(px, &W, p), |s| s[i]) as f64;
-        let dims = if px.iter().any(|t| t[3] != 255) { 4.0 } else { 3.0 };
+        let base_err = block_sse(px, &dec, &w);
+        let factor = smooth.map_or_else(|| crate::rdo::smooth_factor(px, &w, p), |s| s[i]) as f64 * share;
+        let dims = if xy {
+            6.0
+        } else if px.iter().any(|t| t[3] != 255) {
+            4.0
+        } else {
+            3.0
+        };
         let limit = (base_err as f64 * ratio2 + 16.0 * dims * (p.min_rms as f64).powi(2)) as u64;
         let (base_bits, base_state) = model.cost(&base);
         let min_bits = lambda * model.min_cost(16) as f64;
@@ -133,11 +157,14 @@ pub(crate) fn optimize_chunk(
                 continue;
             }
             // Each channel's error is at least its summed difference squared over the texels.
-            let least = (0..4).map(|c| (mine[c] - sums[j][c]).pow(2) as u64).sum::<u64>() / 16;
+            let least = (0..4)
+                .map(|c| (mine[c] - sums[j][c]).pow(2) as u64 * w[c] as u64)
+                .sum::<u64>()
+                / 16;
             if least > limit || factor * least as f64 / 16.0 >= best.score {
                 continue;
             }
-            if let Some(b) = price(prevs[j].bytes, block_sse(px, &decs[j], &W), &best) {
+            if let Some(b) = price(prevs[j].bytes, block_sse(px, &decs[j], &w), &best) {
                 best = b;
             }
         }
@@ -150,10 +177,10 @@ pub(crate) fn optimize_chunk(
             let tail = (v >> start) << start | (u.mode as u128) << 7 | (u.pattern as u128) << 2 | (u.ccs & 3) as u128;
             let mut cands = [None, None];
             if heads.insert(v & ((1u128 << start) - 1)) {
-                cands[0] = reweight(u, ends, px);
+                cands[0] = reweight(u, ends, px, xy);
             }
             if tails.insert(tail) {
-                cands[1] = refit(u, px);
+                cands[1] = refit(u, px, xy);
             }
             for (mut c, err) in cands.into_iter().flatten() {
                 // With the earlier block's hints first: their bytes are the cheapest it can have.
@@ -166,7 +193,7 @@ pub(crate) fn optimize_chunk(
                 debug_assert_eq!(err as u64, {
                     let mut d: Block = [[0; 4]; 16];
                     super::decode(&bytes, &mut d);
-                    block_sse(px, &d, &W)
+                    block_sse(px, &d, &w)
                 });
                 if let Some(b) = price(bytes, err as u64, &best) {
                     best = b;

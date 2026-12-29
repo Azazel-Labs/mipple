@@ -257,7 +257,7 @@ fn hint_errors_match_the_etc_blocks() {
     let sq = |a: u8, b: u8| (a as i32 - b as i32).pow(2) as u32;
     for (name, img) in [("foliage", synth::foliage(64)), ("ui_alpha", synth::ui_alpha(64))] {
         for px in img.blocks() {
-            let raw = encode_block(&px, 5);
+            let raw = encode_block(&px, 5, false);
             let u = Uastc::unpack(&raw).unwrap();
             let mut etc: Block = [[0; 4]; 16];
             crate::etc::decode(&hints::etc1_block(&u), &mut etc);
@@ -294,7 +294,7 @@ fn effort_buys_quality() {
     let psnr = |s: &crate::Surface, effort: u8| {
         let mut e = 0u64;
         let mut dec: Block = [[0; 4]; 16];
-        let raw = encode_surface(s, effort);
+        let raw = encode_surface(s, effort, false);
         for (px, b) in s.blocks().iter().zip(raw.as_chunks::<16>().0) {
             decode(b, &mut dec);
             e += crate::surface::block_sse(px, &dec, &[1; 4]);

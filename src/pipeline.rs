@@ -25,6 +25,8 @@ pub struct EncodeOptions {
     pub srgb: bool,
     /// Input is a tangent-space normal map (renormalized mips).
     pub normal_map: bool,
+    /// What ASTC, UASTC and ETC1S store of a normal map. The other formats have no choice.
+    pub normal_layout: NormalLayout,
     /// Entropy-reduced base encoding (BC7); see [`BlockOpts::reduce_entropy`].
     pub entropy: EntropyMode,
     /// Generate a full mip chain.
@@ -64,6 +66,20 @@ pub enum Role {
     Mask,
 }
 
+/// What a normal map keeps in a format with four channels ([`EncodeOptions::normal_layout`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[cfg_attr(feature = "cli", derive(clap::ValueEnum))]
+pub enum NormalLayout {
+    /// X in red, green and blue and Y in alpha, for a shader that works out Z ([`NORMAL_SWIZZLE`]):
+    /// the two channels do not share endpoints, so this is much closer to the source. It is what a
+    /// Basis Universal transcoder turns into BC5 and EAC RG11.
+    #[default]
+    Xy,
+    /// X, Y and Z in red, green and blue, as in the source: for loaders that expect a plain picture,
+    /// such as glTF's (KHR_texture_basisu).
+    Xyz,
+}
+
 /// Where base encoding runs ([`EncodeOptions::gpu`]). Every GPU encoder writes the same blocks as
 /// the CPU encoder, so this only changes speed.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -84,6 +100,7 @@ impl EncodeOptions {
             effort: crate::format::DEFAULT_EFFORT,
             srgb: format.default_srgb(),
             normal_map: false,
+            normal_layout: NormalLayout::default(),
             entropy: EntropyMode::default(),
             mips: true,
             alpha: AlphaMode::Auto,
@@ -106,7 +123,9 @@ impl EncodeOptions {
             effort: self.effort,
             reduce_entropy: self.entropy.resolve(self.rdo.lambda),
             srgb: self.srgb && self.format.supports_srgb(),
-            luma_alpha: self.normal_map && self.format.is_astc(),
+            luma_alpha: self.normal_map
+                && self.normal_layout == NormalLayout::Xy
+                && (self.format.is_astc() || self.format.is_basis()),
         }
     }
 
@@ -168,20 +187,28 @@ pub struct EncodedTexture {
     pub height: u32,
     pub levels: Vec<Level>,
     /// How a sampler should map the stored channels to RGBA, as KTX2's `KTXswizzle` spells it
-    /// (`None`: as stored). An ASTC normal map's is [`ASTC_NORMAL_SWIZZLE`].
+    /// (`None`: as stored). [`NORMAL_SWIZZLE`] for a normal map stored as [`NormalLayout::Xy`];
+    /// for UASTC and ETC1S, KTX2 records that in the data format descriptor instead.
     pub swizzle: Option<String>,
 }
 
-/// The `KTXswizzle` of an ASTC normal map, stored as `rrrg` (X in red, green and blue, Y in alpha):
-/// X and Y to red and green, blue 0 and alpha 1. A shader reading the stored channels takes X from
-/// green and Y from alpha (`.ga`), as for astcenc's `-normal`.
-pub const ASTC_NORMAL_SWIZZLE: &str = "ga01";
+impl EncodedTexture {
+    /// Whether this is a normal map stored as [`NormalLayout::Xy`].
+    pub fn is_xy(&self) -> bool {
+        self.swizzle.as_deref() == Some(NORMAL_SWIZZLE)
+    }
+}
 
-/// An ASTC normal map's stored layout, `rrrg`: X (red) in red, green and blue, Y (green) in alpha.
-/// The ASTC encoder writes these gray blocks as luminance+alpha (CEM 4 and 5), whose endpoints
-/// spend nothing on a blue channel, and a dual-plane block gives X and Y separate weights, as BC5
-/// does. [`decode_blocks`] undoes it.
-pub fn astc_normal_swizzle(s: &Surface) -> Surface {
+/// The `KTXswizzle` of a normal map stored as `rrrg` ([`NormalLayout::Xy`]): X and Y to red and
+/// green, blue 0 and alpha 1. A shader reading the stored channels takes X from green and Y from
+/// alpha (`.ga`), as for astcenc's `-normal`.
+pub const NORMAL_SWIZZLE: &str = "ga01";
+
+/// A normal map as [`NormalLayout::Xy`] stores it, `rrrg`: X (red) in red, green and blue, Y (green)
+/// in alpha. The encoders write these gray blocks as luminance and alpha, whose endpoints spend
+/// nothing on a blue channel, and a dual-plane block (ASTC, UASTC) or a second plane of blocks
+/// (ETC1S) gives X and Y separate weights, as BC5 does. [`decode_blocks`] undoes it.
+pub fn swizzle_normals(s: &Surface) -> Surface {
     Surface {
         pixels: s.pixels.iter().map(|p| [p[0], p[0], p[0], p[1]]).collect(),
         width: s.width,
@@ -328,12 +355,16 @@ fn encode_surface_raw(surface: &Surface, format: Format, opts: BlockOpts) -> Vec
         Format::EacRg11 => crate::eac::encode_surface(surface, (0, 2), crate::eac::Kind::R11, opts.effort),
         Format::EacR11Snorm => crate::eac::encode_surface(surface, (0, 1), crate::eac::Kind::R11Snorm, opts.effort),
         Format::EacRg11Snorm => crate::eac::encode_surface(surface, (0, 2), crate::eac::Kind::R11Snorm, opts.effort),
-        Format::Uastc => crate::uastc::encode_surface(surface, opts.effort),
+        Format::Uastc => crate::uastc::encode_surface(surface, opts.effort, opts.luma_alpha),
         // As good as its codebooks allow: `encode` does not come here, since λ and the other levels
         // take part in this encode from the start.
         Format::Etc1s => {
-            let p = RdoParams::with_lambda(0.0);
-            crate::etc1s::encode::encode_levels(&[surface], surface.has_alpha(), opts.effort, &p).swap_remove(0)
+            let p = RdoParams {
+                normal_map: opts.luma_alpha,
+                ..RdoParams::with_lambda(0.0)
+            };
+            let alpha = opts.luma_alpha || surface.has_alpha();
+            crate::etc1s::encode::encode_levels(&[surface], alpha, opts.effort, &p).swap_remove(0)
         }
         crate::format::astc!() => {
             let (bw, bh) = format.block_dims();
@@ -408,7 +439,7 @@ pub fn prepare<'a>(surface: &'a Surface, opts: &EncodeOptions) -> Vec<Cow<'a, Su
         vec![top]
     };
     if opts.block_opts().luma_alpha {
-        return levels.iter().map(|l| Cow::Owned(astc_normal_swizzle(l))).collect();
+        return levels.iter().map(|l| Cow::Owned(swizzle_normals(l))).collect();
     }
     if !transparency {
         return levels;
@@ -430,7 +461,9 @@ fn rdo_params(opts: &EncodeOptions) -> RdoParams {
         } else {
             opts.rdo.lambda
         },
-        normal_map: opts.normal_map,
+        // A normal map stored as X, Y and Z is a picture like any other.
+        normal_map: opts.normal_map
+            && (opts.block_opts().luma_alpha || !(opts.format.is_astc() || opts.format.is_basis())),
         ..opts.rdo
     }
 }
@@ -590,8 +623,13 @@ fn encode_with<B: FnMut(usize, &Surface) -> Option<Vec<u8>>>(
     for ((levels, opts, _, _), w) in textures.iter().zip(&mut works) {
         if opts.format == Format::Etc1s {
             let refs: Vec<&Surface> = levels.iter().map(|l| &**l).collect();
-            let alpha = refs.iter().any(|l| l.has_alpha());
-            let data = crate::etc1s::encode::encode_levels(&refs, alpha, opts.effort, &opts.rdo);
+            let xy = opts.block_opts().luma_alpha;
+            let alpha = xy || refs.iter().any(|l| l.has_alpha());
+            let p = RdoParams {
+                normal_map: xy,
+                ..opts.rdo
+            };
+            let data = crate::etc1s::encode::encode_levels(&refs, alpha, opts.effort, &p);
             w.extend(data.into_iter().map(Work::Raw));
         }
     }
@@ -667,7 +705,7 @@ fn encode_with<B: FnMut(usize, &Surface) -> Option<Vec<u8>>>(
                 width,
                 height,
                 levels,
-                swizzle: opts.block_opts().luma_alpha.then(|| ASTC_NORMAL_SWIZZLE.to_owned()),
+                swizzle: opts.block_opts().luma_alpha.then(|| NORMAL_SWIZZLE.to_owned()),
             };
             (tex, report)
         })
@@ -744,20 +782,21 @@ pub fn decode_level_hdr(tex: &EncodedTexture, level: usize) -> crate::hdr::HdrSu
 }
 
 /// Decodes raw blocks back to an image. For BC5 with `normal_map`, Z is reconstructed into blue;
-/// for ASTC with `normal_map`, the stored `rrrg` layout ([`astc_normal_swizzle`]) comes back as X in
-/// red (read from green, as a shader would), Y in green (from alpha), Z reconstructed in blue and
-/// alpha 255. `srgb` is the decode mode, which only ASTC's decode depends on (other formats ignore
+/// for ASTC, UASTC and ETC1S with `normal_map`, the stored `rrrg` layout ([`swizzle_normals`]) comes
+/// back as X in red (read from green, as a shader would), Y in green (from alpha), Z reconstructed
+/// in blue and alpha 255. `srgb` is the decode mode, which only ASTC's decode depends on (other formats ignore
 /// it).
 pub fn decode_blocks(format: Format, data: &[u8], width: u32, height: u32, srgb: bool, normal_map: bool) -> Surface {
+    let unswizzle = |p: &mut [u8; 4]| {
+        let (x, y) = (p[1], p[3]);
+        let v = normal_from_rg(x, y);
+        *p = [x, y, ((v[2] + 1.0) * 127.5 + 0.5) as u8, 255];
+    };
     if format.is_astc() {
         let (bw, bh) = format.block_dims();
         let mut s = crate::astc::decode_rgba(data, width, height, bw, bh, srgb);
         if normal_map {
-            for p in &mut s.pixels {
-                let (x, y) = (p[1], p[3]);
-                let v = normal_from_rg(x, y);
-                *p = [x, y, ((v[2] + 1.0) * 127.5 + 0.5) as u8, 255];
-            }
+            s.pixels.iter_mut().for_each(unswizzle);
         }
         return s;
     }
@@ -773,15 +812,21 @@ pub fn decode_blocks(format: Format, data: &[u8], width: u32, height: u32, srgb:
                 t[2] = ((v[2] + 1.0) * 127.5 + 0.5) as u8;
             }
         }
+        if format.is_basis() && normal_map {
+            out.iter_mut().for_each(unswizzle);
+        }
         let i = i as u32;
         s.write_block(i % bw, i / bw, &out);
     }
     s
 }
 
-/// Decodes one mip level of an encoded texture.
+/// Decodes one mip level of an encoded texture. With `normal_map`, X and Y come back in red and
+/// green and Z in blue however the texture keeps them.
 pub fn decode_level(tex: &EncodedTexture, level: usize, normal_map: bool) -> Surface {
     let l = &tex.levels[level];
+    // Stored as X, Y and Z, it is what it is.
+    let normal_map = normal_map && (tex.is_xy() || !(tex.format.is_astc() || tex.format.is_basis()));
     decode_blocks(tex.format, &l.data, l.width, l.height, tex.srgb, normal_map)
 }
 
@@ -801,6 +846,38 @@ mod tests {
         assert!(!EncodeOptions::new(Format::Bc5).with_role(Role::Albedo).srgb);
     }
 
+    /// A normal map in UASTC or ETC1S is stored `rrrg` too, which the descriptor says and
+    /// `KTXswizzle` does not; stored as X, Y and Z, it is an ordinary texture.
+    #[test]
+    fn basis_normal_maps_store_x_and_y() {
+        let src = crate::synth::normal_rocks(64);
+        for (format, lambda) in [(Format::Uastc, 0.0), (Format::Uastc, 1.0), (Format::Etc1s, 1.0)] {
+            let mut opts = EncodeOptions::new(format).with_role(Role::Normal);
+            opts.rdo.lambda = lambda;
+            let (tex, _) = encode(&src, &opts);
+            assert!(tex.is_xy());
+            let raw = decode_level(&tex, 0, false);
+            assert!(raw.pixels.iter().all(|p| p[0] == p[1] && p[1] == p[2]), "{format}");
+            let ktx = crate::ktx2::write(&tex, Some(3), None, crate::ktx2::PrepMode::Off).unwrap();
+            let keys = crate::ktx2::read_header(&ktx).unwrap().key_values;
+            assert!(keys.iter().all(|(k, _)| k != "KTXswizzle"));
+            let back = crate::ktx2::read(&ktx).unwrap();
+            assert!(back == tex, "{format}");
+            let xy = crate::metrics::normal_lit_psnr(&src, &decode_level(&back, 0, true));
+
+            opts.normal_layout = NormalLayout::Xyz;
+            let (tex, _) = encode(&src, &opts);
+            let ktx = crate::ktx2::write(&tex, Some(3), None, crate::ktx2::PrepMode::Off).unwrap();
+            let back = crate::ktx2::read(&ktx).unwrap();
+            assert!(back == tex && !back.is_xy(), "{format}");
+            let xyz = crate::metrics::normal_lit_psnr(&src, &decode_level(&back, 0, true));
+            assert!(
+                xy > xyz && xyz > 20.0,
+                "{format} λ{lambda}: {xy} dB as X and Y, {xyz} as X, Y and Z"
+            );
+        }
+    }
+
     /// An ASTC normal map is stored `rrrg` as luminance+alpha blocks, says so in KTX2's
     /// `KTXswizzle`, and decodes with `normal_map` back to X and Y in red and green.
     #[test]
@@ -808,12 +885,12 @@ mod tests {
         let src = crate::synth::normal_rocks(64);
         let opts = EncodeOptions::new(Format::Astc6x6).with_role(Role::Normal);
         let (tex, _) = encode(&src, &opts);
-        assert_eq!(tex.swizzle.as_deref(), Some(ASTC_NORMAL_SWIZZLE));
+        assert_eq!(tex.swizzle.as_deref(), Some(NORMAL_SWIZZLE));
         let raw = crate::astc::decode_rgba(&tex.levels[0].data, 64, 64, 6, 6, false);
         assert!(raw.pixels.iter().all(|p| p[0] == p[1] && p[1] == p[2]));
         let ktx = crate::ktx2::write(&tex, Some(3), None, crate::ktx2::PrepMode::Off).unwrap();
         let back = crate::ktx2::read(&ktx).unwrap();
-        assert_eq!(back.swizzle.as_deref(), Some(ASTC_NORMAL_SWIZZLE));
+        assert_eq!(back.swizzle.as_deref(), Some(NORMAL_SWIZZLE));
         let dec = decode_level(&back, 0, true);
         let lit = crate::metrics::normal_lit_psnr(&src, &dec);
         assert!(lit > 30.0, "lit PSNR {lit}");

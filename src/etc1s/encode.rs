@@ -15,10 +15,12 @@
 //!
 //! Three things keep the searches fast. The error of a block with an endpoint is, clamping aside,
 //! a chroma term plus a term of the average channel, which gives a cheap lower bound for the whole
-//! codebook. A selector pattern's error is four table lookups, one per row of texels. And the best
-//! value of a code follows in closed form from a few sums over its blocks.
+//! codebook. A selector pattern's error is a sum of table lookups, which byte shuffles do for 32
+//! patterns at a time ([`super::scan`]). And the best value of a code follows in closed form from a
+//! few sums over its blocks.
 
-use super::codec::{DELTA, History, LEFT, MAX_CODES, Rates, Slice, UP, UP_LEFT, order};
+use super::codec::{DELTA, HISTORY, History, LEFT, MAX_CODES, Rates, Slice, UP, UP_LEFT, order};
+use super::scan::{self, Chunk, Pairs, Shuffle};
 use super::{Endpoint, OPAQUE, Selectors, block_bytes, steps};
 use crate::rdo::RdoParams;
 use crate::surface::{Block, Surface};
@@ -67,6 +69,11 @@ const fn cfg(effort: u8) -> Cfg {
 struct Src {
     v: [[i32; 16]; 3],
     mean: [f32; 3],
+    /// Each texel's average channel.
+    gray: [f32; 16],
+    /// The squared error no color can avoid, short of clamping: that of the texels' chroma to its
+    /// mean, since a block's colors differ only in gray.
+    chroma: f32,
     /// Weight of its squared error in the score.
     w: f32,
     /// The least squared error any endpoint gives it, and that endpoint.
@@ -105,40 +112,20 @@ fn least(t: &Table) -> i32 {
 /// Each texel's best selector.
 #[inline(always)]
 fn best_selectors(t: &Table) -> Selectors {
-    let mut s = 0u32;
-    for i in 0..16 {
-        let k = (0..4).min_by_key(|&k| t[k][i]).unwrap_or(0);
-        s |= (k as u32) << (2 * i);
-    }
-    Selectors(s)
-}
-
-/// The errors of each row of texels by the byte of its selectors.
-type Rows = [[i32; 256]; 4];
-
-#[inline(always)]
-fn rows(t: &Table) -> Rows {
-    let mut out = [[0i32; 256]; 4];
-    for (y, out) in out.iter_mut().enumerate() {
-        let pair = |x: usize| -> [i32; 16] { std::array::from_fn(|b| t[b & 3][y * 4 + x] + t[b >> 2][y * 4 + x + 1]) };
-        let (lo, hi) = (pair(0), pair(2));
-        for (h, out) in hi.iter().zip(out.as_chunks_mut::<16>().0) {
-            for (o, l) in out.iter_mut().zip(&lo) {
-                *o = l + h;
+    let (mut e, mut s) = (t[0], [0u32; 16]);
+    for (k, t) in (1..).zip(&t[1..]) {
+        for i in 0..16 {
+            if t[i] < e[i] {
+                (e[i], s[i]) = (t[i], k);
             }
         }
     }
-    out
-}
-
-#[inline(always)]
-fn row_error(r: &Rows, s: Selectors) -> i32 {
-    let [a, b, c, d] = s.0.to_le_bytes();
-    r[0][a as usize] + r[1][b as usize] + r[2][c as usize] + r[3][d as usize]
+    Selectors((0..16).fold(0, |o, i| o | s[i] << (2 * i)))
 }
 
 /// A block's best ETC1S encoding on its own: for each table, a few rounds of picking selectors and
 /// solving for the base color, from the block's mean and, if `thorough`, from both sides of it.
+#[inline(always)]
 fn fit(b: &Src, thorough: bool) -> (i32, Endpoint) {
     let mut best = (i32::MAX, Endpoint::default());
     let starts: &[f32] = if thorough { &[0.0, 0.5, -0.5] } else { &[0.0] };
@@ -177,32 +164,81 @@ fn fit(b: &Src, thorough: bool) -> (i32, Endpoint) {
 }
 
 /// The plane's blocks as the encoder sees them.
-fn sources(blocks: &[Block], row: usize, alpha: bool, thorough: bool, p: &RdoParams) -> Vec<Src> {
-    // Alpha is one channel, and its plane counts it three times.
-    let share = if alpha { 1.0 / 3.0 } else { 1.0 };
+fn sources<S: Shuffle>(blocks: &[Block], row: usize, alpha: bool, thorough: bool, p: &RdoParams) -> Vec<Src> {
+    // Alpha is one channel, and its plane counts it three times. So does the color plane of a
+    // normal map, with X in every channel and Y in alpha.
+    let share = if alpha || p.normal_map { 1.0 / 3.0 } else { 1.0 };
     let weigh = if alpha { [0, 0, 0, 1] } else { [1, 1, 1, 0] };
     let p = RdoParams { row, ..*p };
     let smooth = crate::rdo::smooth_map(blocks, &weigh, &p);
-    blocks
-        .par_iter()
-        .enumerate()
-        .map(|(i, px)| {
+    each::<S, _>(
+        blocks.len(),
+        #[inline(always)]
+        |i| {
+            let px = &blocks[i];
             let v: [[i32; 16]; 3] =
                 std::array::from_fn(|c| std::array::from_fn(|k| px[k][if alpha { 3 } else { c }] as i32));
             let f = smooth
                 .as_ref()
                 .map_or_else(|| crate::rdo::smooth_factor(px, &weigh, &p), |m| m[i]);
+            let f = if p.normal_map && p.normal_weight > 0.0 {
+                f * crate::rdo::normal_factor(px, 0, 3, p.normal_weight)
+            } else {
+                f
+            };
+            let mean = v.map(|c| c.iter().sum::<i32>() as f32 / 16.0);
+            let (mut gray, mut chroma) = ([0f32; 16], 0f32);
+            for t in 0..16 {
+                let d: [f32; 3] = std::array::from_fn(|c| v[c][t] as f32 - mean[c]);
+                let l = (d[0] + d[1] + d[2]) * (1.0 / 3.0);
+                gray[t] = l + (mean[0] + mean[1] + mean[2]) * (1.0 / 3.0);
+                for d in d {
+                    chroma += (d - l) * (d - l);
+                }
+            }
             let mut b = Src {
                 v,
-                mean: v.map(|c| c.iter().sum::<i32>() as f32 / 16.0),
+                mean,
+                gray,
+                chroma,
                 w: share * f / 16.0,
                 least: 0,
                 own: Endpoint::default(),
             };
             (b.least, b.own) = fit(&b, thorough);
             b
+        },
+    )
+}
+
+/// `f` itself: a closure can only be given `#[inline(always)]` as an argument.
+#[inline(always)]
+fn inline<F>(f: F) -> F {
+    f
+}
+
+/// `f` of `0..n`, on every thread and with the instructions of `S`.
+fn each<S: Shuffle, T: Send>(n: usize, f: impl Fn(usize) -> T + Sync) -> Vec<T> {
+    const TASK: usize = 256;
+    let parts: Vec<Vec<T>> = (0..n.div_ceil(TASK))
+        .into_par_iter()
+        .map(|k| {
+            S::run(
+                #[inline(always)]
+                || {
+                    // A plain loop: the insides of `collect` may be compiled on their own, and so
+                    // without the instructions of `S`.
+                    let mut out = Vec::with_capacity(TASK);
+                    for i in k * TASK..n.min((k + 1) * TASK) {
+                        let t = f(i);
+                        out.push(t);
+                    }
+                    out
+                },
+            )
         })
-        .collect()
+        .collect();
+    parts.into_iter().flatten().collect()
 }
 
 /// A plane's place in the block list.
@@ -294,11 +330,56 @@ impl Shares {
     }
 }
 
+/// Endpoints whose bounds are looked at together.
+const GROUP: usize = 16;
+
+/// Whether any code of a group may score less than `than`: its bound times `w` plus `cost`.
+#[inline(always)]
+fn any_under(low: &[f32], cost: &[f32], w: f32, than: f32) -> bool {
+    let mut any = false;
+    for (&l, &c) in low.iter().zip(cost) {
+        any |= l * w + c < than;
+    }
+    any
+}
+
+/// The place of the least of `v`.
+#[inline(always)]
+fn first_least(v: &[f32]) -> Option<usize> {
+    // The least by place in the group first, which vectorizes.
+    let mut least = [FAR; GROUP];
+    for v in v.chunks(GROUP) {
+        for (l, &x) in least.iter_mut().zip(v) {
+            *l = if x < *l { x } else { *l };
+        }
+    }
+    let mut min = FAR;
+    for l in least {
+        min = min.min(l);
+    }
+    for (g, v) in v.chunks(GROUP).enumerate() {
+        let mut any = false;
+        for &x in v {
+            any |= x == min;
+        }
+        if any {
+            return v.iter().position(|&x| x == min).map(|k| g * GROUP + k);
+        }
+    }
+    None
+}
+
+/// Takes a little off a sum of squares, for the rounding on the way to it.
+const SURE: f32 = 0.9999;
+
 /// The endpoint codebook laid out for the bound on a block's error.
 struct Bounds {
     rgb: [Vec<f32>; 3],
-    /// The largest modifier.
+    /// The modifiers, all with either sign.
+    small: Vec<f32>,
     reach: Vec<f32>,
+    /// 1 where no color is clamped, so that the modifiers move all channels alike; else 0.
+    even: Vec<f32>,
 }
 
 impl Bounds {
@@ -306,7 +387,16 @@ impl Bounds {
         let ch = |c: usize| codes.iter().map(|e| e.base()[c] as f32).collect();
         Bounds {
             rgb: [ch(0), ch(1), ch(2)],
+            small: codes.iter().map(|e| steps(e.inten as usize)[2] as f32).collect(),
             reach: codes.iter().map(|e| steps(e.inten as usize)[3] as f32).collect(),
+            even: codes
+                .iter()
+                .map(|e| {
+                    let m = steps(e.inten as usize)[3];
+                    let even = e.base().iter().all(|&v| v - m >= 0 && v + m <= 255);
+                    even as u8 as f32
+                })
+                .collect(),
         }
     }
 
@@ -315,24 +405,104 @@ impl Bounds {
     /// search can miss a code there; it never misjudges one it looks at.)
     #[inline(always)]
     fn fill(&self, b: &Src, out: &mut Vec<f32>) {
-        out.clear();
+        let n = self.reach.len();
+        out.resize(n, 0.0);
         let [r, g, bl] = &self.rgb;
+        let (out, r, g, bl) = (&mut out[..n], &r[..n], &g[..n], &bl[..n]);
+        let (reach, even) = (&self.reach[..n], &self.even[..n]);
         let m = b.mean;
-        out.extend(
-            r.iter()
-                .zip(g)
-                .zip(bl)
-                .zip(&self.reach)
-                .map(|(((&r, &g), &bl), &reach)| {
-                    let d = [m[0] - r, m[1] - g, m[2] - bl];
-                    let l = (d[0] + d[1] + d[2]) * (1.0 / 3.0);
-                    let all = d[0] * d[0] + d[1] * d[1] + d[2] * d[2];
-                    // The modifiers move all channels alike: they cannot change the chroma, and the
-                    // average channel only so far.
-                    let over = (l.abs() - reach).max(0.0);
-                    16.0 * ((all - 3.0 * l * l).max(0.0) + 3.0 * over * over)
-                }),
-        );
+        for c in 0..n {
+            let d = [m[0] - r[c], m[1] - g[c], m[2] - bl[c]];
+            let l = (d[0] + d[1] + d[2]) * (1.0 / 3.0);
+            let all = d[0] * d[0] + d[1] * d[1] + d[2] * d[2];
+            // The modifiers move all channels alike: they cannot change the chroma, and the average
+            // channel only so far.
+            let over = (l.abs() - reach[c]).max(0.0);
+            out[c] = 16.0 * ((all - 3.0 * l * l).max(0.0) + 3.0 * over * over) + even[c] * b.chroma * SURE;
+        }
+    }
+
+    /// Makes the bounds of codes `at..at + out.len()`, at most [`GROUP`], the error itself where no
+    /// color is clamped.
+    #[inline(always)]
+    fn refine(&self, b: &Src, at: usize, out: &mut [f32]) {
+        let n = out.len().min(GROUP);
+        let lay = |v: &[f32]| -> [f32; GROUP] {
+            let mut o = [0.0; GROUP];
+            o[..n].copy_from_slice(&v[at..at + n]);
+            o
+        };
+        let [r, g, bl] = [lay(&self.rgb[0]), lay(&self.rgb[1]), lay(&self.rgb[2])];
+        let (small, reach, even) = (lay(&self.small), lay(&self.reach), lay(&self.even));
+        let mut gray = [0f32; GROUP];
+        for c in 0..GROUP {
+            gray[c] = (r[c] + g[c] + bl[c]) * (1.0 / 3.0);
+        }
+        let mut e = [0f32; GROUP];
+        for v in b.gray {
+            for c in 0..GROUP {
+                let d = (v - gray[c]).abs();
+                let (x, y) = (d - small[c], d - reach[c]);
+                let (x, y) = (x * x, y * y);
+                e[c] += if x < y { x } else { y };
+            }
+        }
+        let m = b.mean;
+        for c in 0..n {
+            let d = [m[0] - r[c], m[1] - g[c], m[2] - bl[c]];
+            let l = (d[0] + d[1] + d[2]) * (1.0 / 3.0);
+            let all = d[0] * d[0] + d[1] * d[1] + d[2] * d[2];
+            let all = (16.0 * (all - 3.0 * l * l).max(0.0) + b.chroma + 3.0 * e[c]) * SURE;
+            out[c] = if even[c] > 0.0 { all } else { out[c] };
+        }
+    }
+}
+
+/// The squared error that `score` leaves room for, and a little more for the rounding on the way
+/// (errors are whole numbers).
+#[inline(always)]
+fn room(score: f32, w: f32) -> f32 {
+    score / w + 2.0
+}
+
+/// The history of selectors, and its patterns laid out to search.
+struct Recent {
+    history: History,
+    codes: [Chunk; HISTORY / scan::WIDTH],
+}
+
+impl Recent {
+    fn new(selectors: &[Selectors]) -> Self {
+        let mut o = Recent {
+            history: History::new(),
+            codes: [[[0; scan::WIDTH]; 8]; HISTORY / scan::WIDTH],
+        };
+        for k in 0..HISTORY {
+            o.lay(k, selectors);
+        }
+        o
+    }
+
+    #[inline(always)]
+    fn lay(&mut self, k: usize, selectors: &[Selectors]) {
+        let s = selectors[self.history.get(k) as usize];
+        scan::set(&mut self.codes[k / scan::WIDTH], k % scan::WIDTH, s);
+    }
+
+    /// Notes a use of `s`, as the coder will: an index in the history is always sent as its place.
+    #[inline(always)]
+    fn note(&mut self, s: u16, selectors: &[Selectors]) {
+        match self.history.find(s) {
+            Some(k) => {
+                self.history.touch(k);
+                self.lay(k, selectors);
+                self.lay(k / 2, selectors);
+            }
+            None => {
+                let k = self.history.add(s);
+                self.lay(k, selectors);
+            }
+        }
     }
 }
 
@@ -351,7 +521,7 @@ impl State<'_> {
 
     /// Runs `block(span, index in the span, codes this task chose so far)` over every block in
     /// raster order within each task, and gathers the results in order.
-    fn pass<T: Send, C>(
+    fn pass<S: Shuffle, T: Send, C>(
         &self,
         start: impl Fn() -> C + Sync,
         block: impl Fn(&mut C, &Span, usize, &[T], usize) -> T + Sync,
@@ -360,67 +530,97 @@ impl State<'_> {
             .tasks()
             .into_par_iter()
             .map(|(span, y0, y1)| {
-                let mut c = start();
-                let mut out = Vec::with_capacity((y1 - y0) * span.nx);
-                for i in y0 * span.nx..y1 * span.nx {
-                    let t = block(&mut c, &span, i, &out, y0 * span.nx);
-                    out.push(t);
-                }
-                out
+                S::run(
+                    #[inline(always)]
+                    || {
+                        let mut c = start();
+                        let mut out = Vec::with_capacity((y1 - y0) * span.nx);
+                        for i in y0 * span.nx..y1 * span.nx {
+                            let t = block(&mut c, &span, i, &out, y0 * span.nx);
+                            out.push(t);
+                        }
+                        out
+                    },
+                )
             })
             .collect();
         parts.into_iter().flatten().collect()
     }
 
     /// Each block's endpoint, by [`Shares`] and its neighbors, any selectors allowed.
-    fn assign_endpoints(&mut self) {
+    fn assign_endpoints<S: Shuffle>(&mut self) {
         let shares = Shares::new(usage(self.endpoints.len(), &self.e), ENDPOINT_ENTRY);
         let bounds = Bounds::new(&self.endpoints);
         let lambda = self.lambda;
+        // The least a block pays for each code.
+        let least_cost: Vec<f32> = shares.joined.iter().map(|&b| lambda * (2.0 + b)).collect();
         let this = &*self;
-        let new: Vec<u16> = this.pass(Vec::new, |lower: &mut Vec<f32>, span, i, out: &[u16], from| {
-            let b = &this.src[span.first + i];
-            let now = this.e[span.first + i] as usize;
-            let mut best = (FAR, now);
-            for j in [i.checked_sub(1).filter(|_| i % span.nx > 0), i.checked_sub(span.nx)] {
-                let Some(j) = j else { continue };
-                let c = if j >= from {
-                    out[j - from]
-                } else {
-                    this.e[span.first + j]
-                } as usize;
-                let j = least(&table(b, this.endpoints[c])) as f32 * b.w + lambda * NEIGHBOR;
-                if j < best.0 {
-                    best = (j, c);
-                }
-            }
-            if best.0 <= b.least as f32 * b.w + lambda * (NEIGHBOR + 0.5) {
-                return best.1 as u16;
-            }
-            bounds.fill(b, lower);
-            let cost = |c: usize| lambda * (2.0 + shares.bits(now, c));
-            let mut look = |c: usize| {
-                let j = least(&table(b, this.endpoints[c])) as f32 * b.w + cost(c);
-                if j < best.0 {
-                    best = (j, c);
-                }
-            };
-            look(now);
-            let near = (0..lower.len()).min_by(|&x, &y| lower[x].total_cmp(&lower[y]));
-            if let Some(c) = near.filter(|&c| c != now) {
-                look(c);
-            }
-            for c in 0..lower.len() {
-                let low = lower[c] * b.w;
-                if low < best.0 && low + cost(c) < best.0 {
-                    let j = least(&table(b, this.endpoints[c])) as f32 * b.w + cost(c);
+        let new = this.pass::<S, u16, Vec<f32>>(
+            Vec::new,
+            #[inline(always)]
+            |lower, span, i, out, from| {
+                let b = &this.src[span.first + i];
+                let now = this.e[span.first + i] as usize;
+                let mut best = (FAR, now);
+                for j in [i.checked_sub(1).filter(|_| i % span.nx > 0), i.checked_sub(span.nx)] {
+                    let Some(j) = j else { continue };
+                    let c = if j >= from {
+                        out[j - from]
+                    } else {
+                        this.e[span.first + j]
+                    } as usize;
+                    let j = least(&table(b, this.endpoints[c])) as f32 * b.w + lambda * NEIGHBOR;
                     if j < best.0 {
                         best = (j, c);
                     }
                 }
-            }
-            best.1 as u16
-        });
+                if best.0 <= b.least as f32 * b.w + lambda * (NEIGHBOR + 0.5) {
+                    return best.1 as u16;
+                }
+                bounds.fill(b, lower);
+                let cost = inline(
+                    #[inline(always)]
+                    |c: usize| lambda * (2.0 + shares.bits(now, c)),
+                );
+                let score = inline(
+                    #[inline(always)]
+                    |c: usize| least(&table(b, this.endpoints[c])) as f32 * b.w + cost(c),
+                );
+                let mut look = inline(
+                    #[inline(always)]
+                    |c: usize| {
+                        let j = score(c);
+                        if j < best.0 {
+                            best = (j, c);
+                        }
+                    },
+                );
+                look(now);
+                let near = first_least(lower);
+                if let Some(c) = near.filter(|&c| c != now) {
+                    look(c);
+                }
+                for (g, (low, least_cost)) in lower.chunks_mut(GROUP).zip(least_cost.chunks(GROUP)).enumerate() {
+                    if !any_under(low, least_cost, b.w, best.0) {
+                        continue;
+                    }
+                    bounds.refine(b, g * GROUP, low);
+                    if !any_under(low, least_cost, b.w, best.0) {
+                        continue;
+                    }
+                    for (c, &low) in (g * GROUP..).zip(&*low) {
+                        let low = low * b.w;
+                        if low < best.0 && low + cost(c) < best.0 {
+                            let j = score(c);
+                            if j < best.0 {
+                                best = (j, c);
+                            }
+                        }
+                    }
+                }
+                best.1 as u16
+            },
+        );
         self.e = new;
         compact(&mut self.endpoints, &mut self.e);
     }
@@ -483,36 +683,43 @@ impl State<'_> {
     }
 
     /// Each block's selectors for its endpoint, by [`Shares`].
-    fn assign_selectors(&mut self) {
+    fn assign_selectors<S: Shuffle>(&mut self) {
         let shares = Shares::new(usage(self.selectors.len(), &self.s), SELECTOR_ENTRY);
         // Cheapest first, so a search can stop once the bits alone cost too much.
         let mut cheap: Vec<u16> = (0..self.selectors.len() as u16).collect();
         cheap.sort_by(|&a, &b| shares.joined[a as usize].total_cmp(&shares.joined[b as usize]));
         let codes: Vec<Selectors> = cheap.iter().map(|&c| self.selectors[c as usize]).collect();
+        let chunks = scan::chunks(&codes);
         let lambda = self.lambda;
-        let new: Vec<u16> = (0..self.src.len())
-            .into_par_iter()
-            .map(|i| {
+        let new = each::<S, _>(
+            self.src.len(),
+            #[inline(always)]
+            |i| {
                 let b = &self.src[i];
-                let t = table(b, self.endpoints[self.e[i] as usize]);
-                let floor = least(&t) as f32 * b.w;
-                let r = rows(&t);
+                let t = Pairs::new(&table(b, self.endpoints[self.e[i] as usize]));
+                let floor = t.floor() as f32 * b.w;
                 let now = self.s[i] as usize;
-                let own = row_error(&r, self.selectors[now]) as f32 * b.w + lambda * shares.own[now];
+                let own = t.error(self.selectors[now]) as f32 * b.w + lambda * shares.own[now];
                 let mut best = (own, now);
-                for (&c, &s) in cheap.iter().zip(&codes) {
-                    let c = c as usize;
-                    if floor + lambda * shares.joined[c] >= best.0 {
-                        break;
-                    }
-                    let j = row_error(&r, s) as f32 * b.w + lambda * shares.bits(now, c);
-                    if j < best.0 {
-                        best = (j, c);
-                    }
-                }
+                t.search::<S, _>(
+                    &chunks,
+                    &mut best,
+                    #[inline(always)]
+                    |best, at| room(best.0 - floor - lambda * shares.joined[cheap[at] as usize], b.w),
+                    #[inline(always)]
+                    |best, k| {
+                        // The last chunk has more places than codes.
+                        let Some(&c) = cheap.get(k) else { return };
+                        let c = c as usize;
+                        let j = t.error(codes[k]) as f32 * b.w + lambda * shares.bits(now, c);
+                        if j < best.0 {
+                            *best = (j, c);
+                        }
+                    },
+                );
                 best.1 as u16
-            })
-            .collect();
+            },
+        );
         self.s = new;
         compact(&mut self.selectors, &mut self.s);
     }
@@ -576,7 +783,7 @@ impl State<'_> {
     }
 
     /// Each block's endpoint and selectors together, by the coder's measured costs.
-    fn assign_both(&mut self, tries: usize) {
+    fn assign_both<S: Shuffle>(&mut self, tries: usize) {
         self.sort_endpoints();
         let rates = Rates::measure(&self.slices(), self.endpoints.len(), self.selectors.len());
         // A code's entry goes when its last block leaves.
@@ -590,125 +797,174 @@ impl State<'_> {
             .iter()
             .map(|&c| (full[c as usize], self.selectors[c as usize]))
             .collect();
+        let chunks = scan::chunks(&codes.iter().map(|c| c.1).collect::<Vec<_>>());
         let least_place = rates.place.iter().copied().fold(FAR, f32::min);
         let least_bits = codes.first().map_or(0.0, |c| c.0).min(least_place);
         let bounds = Bounds::new(&self.endpoints);
         let lambda = self.lambda;
         let n = self.endpoints.len();
         let this = &*self;
+        // What sending each code as a difference costs, by code after the first `n - prev` places.
+        let way = rates.way[DELTA as usize];
+        let ahead: Vec<f32> = rates.delta[..n]
+            .iter()
+            .chain(&rates.delta[..n])
+            .map(|&d| lambda * (way + d))
+            .collect();
+        let entry_cost: Vec<f32> = entry_e.iter().map(|&b| lambda * b).collect();
         struct Work {
             lower: Vec<f32>,
+            cost: Vec<f32>,
             /// (score with free selectors, bits, code)
             list: Vec<(f32, f32, usize)>,
-            history: History,
+            recent: Recent,
         }
         let start = || Work {
             lower: Vec::new(),
+            cost: Vec::new(),
             list: Vec::new(),
-            history: History::new(),
+            recent: Recent::new(&this.selectors),
         };
-        let new: Vec<(u16, u16)> = this.pass(start, |w, span, i, out: &[(u16, u16)], from| {
-            let at = span.first + i;
-            let b = &this.src[at];
-            let e_of = |j: usize| -> usize {
-                if j >= from {
-                    out[j - from].0 as usize
-                } else {
-                    this.e[span.first + j] as usize
-                }
-            };
-            let (x, y) = (i % span.nx, i / span.nx);
-            let prev = if i > 0 { e_of(i - 1) } else { 0 };
-            let free = |c: usize, bits: f32| {
-                let e = least(&table(b, this.endpoints[c]));
-                (e as f32 * b.w + lambda * bits, bits, c)
-            };
-            let sent = |c: usize| {
-                let d = if c >= prev { c - prev } else { c + n - prev };
-                rates.way[DELTA as usize] + rates.delta[d] + entry_e[c]
-            };
-            w.list.clear();
-            for (way, j) in [
-                (LEFT, (x > 0).then(|| i - 1)),
-                (UP, (y > 0).then(|| i - span.nx)),
-                (UP_LEFT, (x > 0 && y > 0).then(|| i - span.nx - 1)),
-            ] {
-                if let Some(j) = j {
-                    let c = e_of(j);
-                    if w.list.iter().all(|l| l.2 != c) {
-                        w.list.push(free(c, rates.way[way as usize]));
-                    }
-                }
-            }
-            let near = w.list.len();
-            let now = this.e[at] as usize;
-            if w.list.iter().all(|l| l.2 != now) {
-                w.list.push(free(now, sent(now)));
-            }
-            // The others worth a look: `tries` of them with the lowest scores.
-            let sure = b.least as f32 * b.w + lambda * rates.way.iter().copied().fold(FAR, f32::min);
-            if w.list.iter().all(|l| l.0 > sure + lambda) {
-                bounds.fill(b, &mut w.lower);
-                for c in 0..n {
-                    let low = w.lower[c] * b.w;
-                    let worst = if w.list.len() < near + tries + 1 {
-                        FAR
+        let new: Vec<(u16, u16)> = this.pass::<S, _, Work>(
+            start,
+            #[inline(always)]
+            |w, span, i, out: &[(u16, u16)], from| {
+                let at = span.first + i;
+                let b = &this.src[at];
+                let e_of = |j: usize| -> usize {
+                    if j >= from {
+                        out[j - from].0 as usize
                     } else {
-                        w.list[near..].iter().fold(0f32, |m, l| m.max(l.0))
+                        this.e[span.first + j] as usize
+                    }
+                };
+                let (x, y) = (i % span.nx, i / span.nx);
+                let prev = if i > 0 { e_of(i - 1) } else { 0 };
+                let free = inline(
+                    #[inline(always)]
+                    |c: usize, bits: f32| {
+                        let e = least(&table(b, this.endpoints[c]));
+                        (e as f32 * b.w + lambda * bits, bits, c)
+                    },
+                );
+                let sent = |c: usize| {
+                    let d = if c >= prev { c - prev } else { c + n - prev };
+                    way + rates.delta[d] + entry_e[c]
+                };
+                w.list.clear();
+                for (way, j) in [
+                    (LEFT, (x > 0).then(|| i - 1)),
+                    (UP, (y > 0).then(|| i - span.nx)),
+                    (UP_LEFT, (x > 0 && y > 0).then(|| i - span.nx - 1)),
+                ] {
+                    if let Some(j) = j {
+                        let c = e_of(j);
+                        if w.list.iter().all(|l| l.2 != c) {
+                            w.list.push(free(c, rates.way[way as usize]));
+                        }
+                    }
+                }
+                let near = w.list.len();
+                let now = this.e[at] as usize;
+                if w.list.iter().all(|l| l.2 != now) {
+                    w.list.push(free(now, sent(now)));
+                }
+                // The others worth a look: `tries` of them with the lowest scores.
+                let sure = b.least as f32 * b.w + lambda * rates.way.iter().copied().fold(FAR, f32::min);
+                if w.list.iter().all(|l| l.0 > sure + lambda) {
+                    bounds.fill(b, &mut w.lower);
+                    w.cost.resize(n, 0.0);
+                    for ((cost, a), b) in w.cost.iter_mut().zip(&ahead[n - prev..2 * n - prev]).zip(&entry_cost) {
+                        *cost = a + b;
+                    }
+                    let worst = |list: &[(f32, f32, usize)]| {
+                        if list.len() < near + tries + 1 {
+                            FAR
+                        } else {
+                            list[near..].iter().fold(0f32, |m, l| m.max(l.0))
+                        }
                     };
-                    if low >= worst || w.list.iter().any(|l| l.2 == c) {
-                        continue;
-                    }
-                    let bits = sent(c);
-                    if low + lambda * bits >= worst {
-                        continue;
-                    }
-                    let l = free(c, bits);
-                    if w.list.len() < near + tries + 1 {
-                        w.list.push(l);
-                    } else if l.0 < worst
-                        && let Some(k) = (near..w.list.len()).max_by(|&a, &b| w.list[a].0.total_cmp(&w.list[b].0))
-                    {
-                        w.list[k] = l;
-                    }
-                }
-            }
-            w.list.sort_by(|a, b| a.0.total_cmp(&b.0));
-            let mut best = (FAR, now, this.s[at]);
-            for &(score, bits, c) in &w.list {
-                if score + lambda * least_bits >= best.0 {
-                    break;
-                }
-                let t = table(b, this.endpoints[c]);
-                let e_cost = lambda * bits;
-                let r = rows(&t);
-                for k in 0..super::codec::HISTORY {
-                    let s = w.history.get(k);
-                    let Some(&code) = this.selectors.get(s as usize) else {
-                        continue;
-                    };
-                    let j = row_error(&r, code) as f32 * b.w + e_cost + lambda * rates.place[k];
-                    if j < best.0 {
-                        best = (j, c, s);
+                    let mut limit = worst(&w.list);
+                    for g in (0..n).step_by(GROUP) {
+                        let group = g..n.min(g + GROUP);
+                        // A little more, for the costs' rounding: they were added up in another order.
+                        if !any_under(&w.lower[group.clone()], &w.cost[group.clone()], b.w, limit * 1.0001) {
+                            continue;
+                        }
+                        bounds.refine(b, g, &mut w.lower[group.clone()]);
+                        if !any_under(&w.lower[group.clone()], &w.cost[group.clone()], b.w, limit * 1.0001) {
+                            continue;
+                        }
+                        for c in group {
+                            let low = w.lower[c] * b.w;
+                            if low >= limit || w.list.iter().any(|l| l.2 == c) {
+                                continue;
+                            }
+                            let bits = sent(c);
+                            if low + lambda * bits >= limit {
+                                continue;
+                            }
+                            let l = free(c, bits);
+                            if w.list.len() < near + tries + 1 {
+                                w.list.push(l);
+                            } else if l.0 < limit
+                                && let Some(k) =
+                                    (near..w.list.len()).max_by(|&a, &b| w.list[a].0.total_cmp(&w.list[b].0))
+                            {
+                                w.list[k] = l;
+                            }
+                            limit = worst(&w.list);
+                        }
                     }
                 }
-                for (&k, &(bits, code)) in cheap.iter().zip(&codes) {
-                    if score + lambda * bits >= best.0 {
+                w.list.sort_by(|a, b| a.0.total_cmp(&b.0));
+                let mut best = (FAR, now, this.s[at]);
+                // Any score in reach, to start with something: the first endpoint and today's selectors.
+                let mut cap = FAR;
+                for &(score, bits, c) in &w.list {
+                    if score + lambda * least_bits >= best.0 {
                         break;
                     }
-                    let j = row_error(&r, code) as f32 * b.w + e_cost + lambda * bits;
-                    if j < best.0 {
-                        best = (j, c, k);
+                    let t = Pairs::new(&table(b, this.endpoints[c]));
+                    let e_cost = lambda * bits;
+                    if cap == FAR {
+                        let s = this.s[at] as usize;
+                        cap = t.error(this.selectors[s]) as f32 * b.w + e_cost + lambda * full[s];
                     }
+                    let recent = &w.recent;
+                    t.search::<S, _>(
+                        &recent.codes,
+                        &mut best,
+                        #[inline(always)]
+                        |best, _| room(best.0.min(cap) - score - lambda * least_place, b.w),
+                        #[inline(always)]
+                        |best, k| {
+                            let s = recent.history.get(k);
+                            let j = t.error(this.selectors[s as usize]) as f32 * b.w + e_cost + lambda * rates.place[k];
+                            if j < best.0 {
+                                *best = (j, c, s);
+                            }
+                        },
+                    );
+                    t.search::<S, _>(
+                        &chunks,
+                        &mut best,
+                        #[inline(always)]
+                        |best, at| room(best.0.min(cap) - score - lambda * codes[at].0, b.w),
+                        #[inline(always)]
+                        |best, k| {
+                            let Some(&(bits, code)) = codes.get(k) else { return };
+                            let j = t.error(code) as f32 * b.w + e_cost + lambda * bits;
+                            if j < best.0 {
+                                *best = (j, c, cheap[k]);
+                            }
+                        },
+                    );
                 }
-            }
-            // As the coder will: an index in the history is always sent as its place.
-            match w.history.find(best.2) {
-                Some(k) => w.history.touch(k),
-                None => w.history.add(best.2),
-            }
-            (best.1 as u16, best.2)
-        });
+                w.recent.note(best.2, &this.selectors);
+                (best.1 as u16, best.2)
+            },
+        );
         (self.e, self.s) = new.into_iter().unzip();
         compact(&mut self.endpoints, &mut self.e);
         compact(&mut self.selectors, &mut self.s);
@@ -732,8 +988,18 @@ fn heaviest<T: Copy + Ord + std::hash::Hash>(all: &[T], weight: impl Fn(usize) -
 }
 
 /// Encodes a texture's levels, largest first, to raw blocks ([`super::block_bytes`]) each. `alpha`
-/// says whether to encode alpha; without it every block is opaque.
+/// says whether to encode alpha; without it every block is opaque. With `p.normal_map` the levels
+/// hold a normal map's X in red, green and blue and its Y in alpha.
 pub fn encode_levels(levels: &[&Surface], alpha: bool, effort: u8, p: &RdoParams) -> Vec<Vec<u8>> {
+    match crate::simd::level() {
+        #[cfg(target_arch = "x86_64")]
+        crate::simd::Level::Avx2 => encode_with::<scan::Avx2>(levels, alpha, effort, p),
+        _ => encode_with::<scan::Baseline>(levels, alpha, effort, p),
+    }
+}
+
+/// [`encode_levels`] with the instructions of `S`, which change its speed only.
+fn encode_with<S: Shuffle>(levels: &[&Surface], alpha: bool, effort: u8, p: &RdoParams) -> Vec<Vec<u8>> {
     let cfg = cfg(effort);
     let mut src: Vec<Src> = Vec::new();
     let mut spans: Vec<Span> = Vec::new();
@@ -746,7 +1012,7 @@ pub fn encode_levels(levels: &[&Surface], alpha: bool, effort: u8, p: &RdoParams
                 nx,
                 ny: b.len() / nx.max(1),
             });
-            src.extend(sources(b, nx, alpha, effort >= 5, p));
+            src.extend(sources::<S>(b, nx, alpha, effort >= 5, p));
         }
     }
     let own: Vec<Endpoint> = src.iter().map(|b| b.own).collect();
@@ -760,24 +1026,30 @@ pub fn encode_levels(levels: &[&Surface], alpha: bool, effort: u8, p: &RdoParams
         e,
         s: Vec::new(),
     };
-    let free = |st: &State, i: usize| best_selectors(&table(&st.src[i], st.endpoints[st.e[i] as usize]));
+    let free = |st: &State| -> Vec<Selectors> {
+        each::<S, _>(
+            src.len(),
+            #[inline(always)]
+            |i| best_selectors(&table(&st.src[i], st.endpoints[st.e[i] as usize])),
+        )
+    };
     for _ in 0..cfg.endpoint_passes {
-        st.assign_endpoints();
-        let picks: Vec<Selectors> = (0..src.len()).into_par_iter().map(|i| free(&st, i)).collect();
+        st.assign_endpoints::<S>();
+        let picks: Vec<Selectors> = free(&st);
         st.move_endpoints(|i| picks[i]);
     }
-    let picks: Vec<Selectors> = (0..src.len()).into_par_iter().map(|i| free(&st, i)).collect();
+    let picks: Vec<Selectors> = free(&st);
     // A pattern's weight: how far apart the colors are that a wrong one would mix up.
     (st.selectors, st.s) = heaviest(&picks, |i| {
         let reach = steps(st.endpoints[st.e[i] as usize].inten as usize)[3] as f32;
         src[i].w * reach * reach
     });
     for _ in 0..cfg.selector_passes {
-        st.assign_selectors();
+        st.assign_selectors::<S>();
         st.move_selectors();
     }
     for _ in 0..cfg.joint_passes {
-        st.assign_both(cfg.tries);
+        st.assign_both::<S>(cfg.tries);
         let picks: Vec<Selectors> = st.s.iter().map(|&s| st.selectors[s as usize]).collect();
         st.move_endpoints(|i| picks[i]);
         st.move_selectors();
@@ -805,7 +1077,7 @@ pub fn encode_levels(levels: &[&Surface], alpha: bool, effort: u8, p: &RdoParams
 pub fn encode_block(px: &Block) -> [u8; 16] {
     let p = RdoParams::with_lambda(0.0);
     let one = |alpha: bool| {
-        let b = &sources(std::slice::from_ref(px), 0, alpha, true, &p)[0];
+        let b = &sources::<scan::Baseline>(std::slice::from_ref(px), 0, alpha, true, &p)[0];
         (b.own, best_selectors(&table(b, b.own)))
     };
     let opaque = px.iter().all(|t| t[3] == 255);

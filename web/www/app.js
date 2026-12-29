@@ -23,7 +23,12 @@ const FORMAT_NOTES = {
   "astc-4x4": "8 bits/texel · RGB or RGBA, 4×4 texels per 16-byte block · the mobile counterpart of BC7",
   "astc-6x6": "3.56 bits/texel · RGB or RGBA, 6×6 texels per block · smaller than any BC format at some cost in detail",
   "astc-8x8": "2 bits/texel · RGB or RGBA, 8×8 texels per block · for large, soft textures",
+  uastc: "8 bits/texel · RGB or RGBA · Basis Universal's quality format: one file that the loader turns into BC7, ASTC or whatever the GPU reads",
+  etc1s: "about 1 bit/texel in the file · RGB or RGBA · Basis Universal's small format, made from shared codebooks: one file for every GPU, at a visible cost in detail",
 };
+
+// ETC1S trades quality for size on a scale of its own.
+const ETC1S_LAMBDA = 5;
 
 const DEFAULTS = {
   format: "bc1",
@@ -46,6 +51,7 @@ const nf = new Intl.NumberFormat("en-US");
 const state = {
   settings: { ...DEFAULTS },
   colorFormat: "bc1", // restored when leaving a normal map
+  otherLambda: ETC1S_LAMBDA, // ETC1S's λ while another format is chosen, and the other way round
   source: null, // { name, fileName, bytes: ArrayBuffer | null, blob: Blob | null, sampleId }
   image: null, // { width, height, rgba, sourceWidth, sourceHeight }
   prev: null, // previous result on the same image, for the deltas
@@ -176,6 +182,14 @@ function showPlaceholder(text, error = false) {
   p.classList.toggle("error", error);
 }
 
+function setFormat(format) {
+  const s = state.settings;
+  if ((format === "etc1s") !== (s.format === "etc1s")) {
+    [s.lambda, state.otherLambda] = [state.otherLambda, s.lambda];
+  }
+  s.format = format;
+}
+
 // ---------------------------------------------------------------------------------------------
 // Loading images
 
@@ -242,10 +256,10 @@ function selectSample(sample) {
   if (sample.normal && !s.normal) {
     state.colorFormat = s.format === "bc5" ? state.colorFormat : s.format;
     s.normal = true;
-    s.format = "bc5";
+    setFormat("bc5");
   } else if (!sample.normal && s.normal) {
     s.normal = false;
-    s.format = state.colorFormat;
+    setFormat(state.colorFormat);
   }
   state.source = {
     name: sample.name,
@@ -372,7 +386,9 @@ function showResult(r, s) {
   $("s-bpt").textContent = bpt.toFixed(3);
   setDelta("d-bpt", bpt, prev?.bpt, { rel: true, digits: 1, higherIsBetter: false });
   $("s-size").textContent =
-    s.zstd > 0
+    s.format === "etc1s"
+      ? `${nf.format(r.storedBytes)} B with its codebooks · ${r.width}×${r.height}`
+      : s.zstd > 0
       ? `${nf.format(r.storedBytes)} B after Zstd-${s.zstd} · level 0, ${r.width}×${r.height}`
       : `${nf.format(r.storedBytes)} B of raw blocks (Zstd off) · ${r.width}×${r.height}`;
 
@@ -385,8 +401,8 @@ function showResult(r, s) {
   $("normal-stat").hidden = !Number.isFinite(r.normalDeg);
   $("s-normal").textContent = Number.isFinite(r.normalDeg) ? `${r.normalDeg.toFixed(2)}°` : "–";
   $("s-time").textContent = fmtMs(r.baseMs + r.rdoMs);
-  $("s-rdo").textContent = s.lambda > 0 ? `${((100 * r.rdoChanged) / Math.max(1, r.blocks)).toFixed(1)}%` : "off";
-  $("s-raw").textContent = fmtBytes(r.rawBytes);
+  $("s-rdo").textContent = s.format === "etc1s" ? "–" : s.lambda > 0 ? `${((100 * r.rdoChanged) / Math.max(1, r.blocks)).toFixed(1)}%` : "off";
+  $("s-raw").textContent = s.format === "etc1s" ? "–" : fmtBytes(r.rawBytes);
   $("s-file").textContent = fmtBytes(r.fileBytes);
 
   const img = state.image;
@@ -486,7 +502,7 @@ function bindControls() {
   $("format").addEventListener("click", (e) => {
     const f = e.target.closest("button")?.dataset.format;
     if (!f || f === state.settings.format) return;
-    state.settings.format = f;
+    setFormat(f);
     if (!state.settings.normal) state.colorFormat = f;
     syncControls();
     scheduleEncode(0);
@@ -518,6 +534,8 @@ function bindControls() {
   $("reset").addEventListener("click", () => {
     const keep = { format: state.settings.format, normal: state.settings.normal, maxSize: state.settings.maxSize };
     state.settings = { ...DEFAULTS, ...keep };
+    if (keep.format === "etc1s") state.settings.lambda = ETC1S_LAMBDA;
+    state.otherLambda = keep.format === "etc1s" ? DEFAULTS.lambda : ETC1S_LAMBDA;
     syncControls();
     scheduleEncode(0);
   });
@@ -647,7 +665,8 @@ function writeHash() {
   if (state.source?.sampleId) p.set("img", state.source.sampleId);
   for (const [k, key] of Object.entries(HASH_KEYS)) {
     const v = state.settings[key];
-    if (v !== DEFAULTS[key]) p.set(k, typeof v === "boolean" ? Number(v) : v);
+    const d = key === "lambda" && state.settings.format === "etc1s" ? ETC1S_LAMBDA : DEFAULTS[key];
+    if (v !== d) p.set(k, typeof v === "boolean" ? Number(v) : v);
   }
   const h = p.toString();
   history.replaceState(null, "", h ? `#${h}` : location.pathname + location.search);
@@ -666,6 +685,10 @@ function readHash() {
   }
   if (!FORMAT_NOTES[s.format]) s.format = DEFAULTS.format;
   if (!["auto", "on", "off"].includes(s.entropy)) s.entropy = DEFAULTS.entropy;
+  if (s.format === "etc1s") {
+    state.otherLambda = DEFAULTS.lambda;
+    if (!p.has("l")) s.lambda = ETC1S_LAMBDA;
+  }
   s.lambda = LAMBDAS[nearestLambda(s.lambda)];
   s.effort = Math.min(9, Math.max(0, Math.round(s.effort)));
   if (!s.normal && s.format !== "bc4" && s.format !== "bc5") state.colorFormat = s.format;

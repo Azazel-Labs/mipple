@@ -1739,14 +1739,9 @@ const NORMAL_Z2_MIN: f32 = 1.0 / 16.0;
 /// dx² + dy² + (x dx + y dy)² / z² to first order; for uncorrelated channel errors of equal size
 /// that is (dx² + dy²) (1 + (x² + y²) / 2z²). Lambert shading averaged over all light directions
 /// sees a third of the squared normal error, so this weights the error of the lit output. 1 for a
-/// flat normal, growing as normals tilt.
-fn normal_factor(src: &Block, strength: f32) -> f32 {
-    normal_factor_of(src, 0, 1, strength)
-}
-
-/// [`normal_factor`] of texels with X in channel `cx` and Y in channel `cy`, any number of them
-/// (ASTC footprints; ASTC normal maps keep Y in alpha).
-pub(crate) fn normal_factor_of(src: &[Rgba], cx: usize, cy: usize, strength: f32) -> f32 {
+/// flat normal, growing as normals tilt. `cx` and `cy` are the channels of X and Y: ASTC, UASTC and
+/// ETC1S keep Y in alpha.
+pub(crate) fn normal_factor(src: &[Rgba], cx: usize, cy: usize, strength: f32) -> f32 {
     let mut s = 0f32;
     for t in src {
         let x = t[cx] as f32 / 127.5 - 1.0;
@@ -3669,12 +3664,21 @@ pub(crate) fn chunk_tasks<'a>(
     assert_eq!(src.len(), blocks.len());
     let chunk = (p.chunk_bytes_for(format) / format.block_bytes()).max(1);
     let mut smooth = smooth_map(src, &w, &p);
-    if p.normal_map && p.normal_weight > 0.0 && matches!(format, Format::Bc5 | Format::EacRg11 | Format::EacRg11Snorm) {
+    // Which channels hold X and Y.
+    let xy = match format {
+        Format::Bc5 | Format::EacRg11 | Format::EacRg11Snorm => Some((0, 1)),
+        Format::Uastc => Some((0, 3)),
+        _ => None,
+    };
+    if let Some((x, y)) = xy
+        && p.normal_map
+        && p.normal_weight > 0.0
+    {
         let base = smooth.unwrap_or_else(|| src.iter().map(|b| smooth_factor(b, &w, &p)).collect());
         smooth = Some(
             base.iter()
                 .zip(src)
-                .map(|(&f, b)| f * normal_factor(b, p.normal_weight))
+                .map(|(&f, b)| f * normal_factor(b, x, y, p.normal_weight))
                 .collect(),
         );
     }
@@ -3705,13 +3709,13 @@ mod tests {
     #[test]
     fn normal_factor_grows_with_tilt() {
         let block = |r: u8, g: u8| [[r, g, 255, 255]; 16];
-        let flat = normal_factor(&block(128, 128), 1.0);
+        let flat = normal_factor(&block(128, 128), 0, 1, 1.0);
         assert!((flat - 1.0).abs() < 1e-3, "{flat}");
-        let tilted = normal_factor(&block(200, 128), 1.0);
+        let tilted = normal_factor(&block(200, 128), 0, 1, 1.0);
         assert!(tilted > 1.1, "{tilted}");
-        let edge = normal_factor(&block(255, 255), 1.0);
+        let edge = normal_factor(&block(255, 255), 0, 1, 1.0);
         assert!(edge.is_finite() && edge > tilted && edge <= 1.0 + 2.0 / (2.0 * NORMAL_Z2_MIN));
-        assert_eq!(normal_factor(&block(200, 128), 0.0), 1.0);
+        assert_eq!(normal_factor(&block(200, 128), 0, 1, 0.0), 1.0);
     }
 
     /// The kept context gives what a fresh one does, across levels and sizes in any order.

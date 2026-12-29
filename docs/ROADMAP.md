@@ -87,8 +87,8 @@ Goal: meet or beat the quality and speed of the best open encoders per format, t
   `-normal -fast` at 6x6 and 8x8.
 - [ ] **ETC2 / EAC:** a SIMD batch encoder (eight blocks per call, as BC1 / BC6H; what it would widen is the
   scalar glue between kernels, which must keep its order to stay byte-identical) and a GPU kernel.
-- [ ] **Basis Universal:** SIMD kernels for the UASTC and ETC1S encoders, normal maps stored as Basis loaders
-  expect them (X in RGB, Y in alpha), and formats in the browser demo.
+- [x] **Basis Universal:** a vectorized search for ETC1S, normal maps stored as Basis loaders expect them (X in
+  RGB, Y in alpha, or all three for glTF), and both formats in the browser demo.
 - [ ] **BC6H and BC3 GPU kernels.** A BC6H kernel was tried and not merged: its exact-integer CPU path was
   1.15-1.32× slower (DEADENDS).
 - [ ] **Competitors:** add bc7g to `scripts/compete.py` when it ships (unreleased, checked 2026-11-16).

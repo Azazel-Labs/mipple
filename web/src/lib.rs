@@ -142,32 +142,20 @@ pub struct Settings {
 #[wasm_bindgen]
 impl Settings {
     /// `mipple encode` defaults for `format` (bc1, bc3, bc4, bc5, bc7, etc2-rgb, etc2-rgba, eac-r11, eac-rg11,
-    /// astc-4x4, astc-6x6, astc-8x8) and BC7 `entropy` (off, on, auto).
+    /// astc-4x4 to astc-12x12, uastc, etc1s) and BC7 `entropy` (off, on, auto).
     #[wasm_bindgen(constructor)]
     pub fn new(format: &str, entropy: &str) -> Result<Settings, JsError> {
         Self::parse(format, entropy).map_err(|e| js_error(&e))
     }
 
-    /// The equivalent command line, for an input file named `input`.
+    /// The equivalent command line, for an input file named `input`. It always gives λ, whose default
+    /// depends on the format.
     pub fn command(&self, input: &str) -> String {
         let d = RdoParams::default();
         let mut c = format!(
             "mipple encode {input} -o out.ktx2 -f {} -e {}",
             self.format, self.effort
         );
-        if self.format.is_astc() {
-            // No RDO, so none of its flags.
-            if self.normal {
-                c += " --normal";
-            }
-            if !self.mips {
-                c += " --no-mips";
-            }
-            if self.zstd != DEFAULT_ZSTD {
-                c += &format!(" --zstd {}", self.zstd);
-            }
-            return c;
-        }
         c += &format!(" -l {}", self.lambda);
         if self.entropy != EntropyMode::default() {
             c += &format!(" --entropy {}", entropy_name(self.entropy));
@@ -178,7 +166,7 @@ impl Settings {
         if !self.mips {
             c += " --no-mips";
         }
-        if self.zstd != DEFAULT_ZSTD {
+        if self.zstd != DEFAULT_ZSTD && self.format != Format::Etc1s {
             c += &format!(" --zstd {}", self.zstd);
         }
         for (flag, v, default) in [
@@ -254,18 +242,17 @@ impl Settings {
 
     /// The `KTXwriterScParams` value `mipple encode` writes.
     fn sc_params(&self, opts: &EncodeOptions) -> String {
-        if self.format.is_astc() {
-            return format!("--format {} --effort {} --zstd {}", self.format, opts.effort, self.zstd);
+        let mut p = format!(
+            "--format {} --effort {} --lambda {}",
+            self.format, opts.effort, opts.rdo.lambda
+        );
+        if self.format == Format::Etc1s {
+            return p;
         }
-        format!(
-            "--format {} --effort {} --lambda {} --entropy {} --window {} --zstd {}",
-            self.format,
-            opts.effort,
-            opts.rdo.lambda,
-            entropy_name(self.entropy),
-            opts.rdo.window_for(self.format),
-            self.zstd
-        )
+        if !self.format.is_astc() {
+            p += &format!(" --entropy {}", entropy_name(self.entropy));
+        }
+        p + &format!(" --window {} --zstd {}", opts.rdo.window_for(self.format), self.zstd)
     }
 }
 
@@ -285,7 +272,8 @@ pub struct Encoded {
     /// Level 0 blocks before Zstd.
     #[wasm_bindgen(readonly)]
     pub raw_bytes: usize,
-    /// Level 0 blocks after Zstd (as stored in the file; the raw size with Zstd off).
+    /// Level 0 blocks after Zstd (as stored in the file; the raw size with Zstd off). For ETC1S, its
+    /// indices and the codebooks, which any other levels share.
     #[wasm_bindgen(readonly)]
     pub stored_bytes: usize,
     /// The whole .ktx2 file: every level plus header, DFD and key/value data.
@@ -297,7 +285,8 @@ pub struct Encoded {
     /// Level 0 RMS error over the same channels, in 8-bit steps.
     #[wasm_bindgen(readonly)]
     pub rmse: f64,
-    /// Level 0 SSIM: luma for BC1/BC3/BC7/ETC2, R for BC4/EAC R11, mean of R and G for BC5/EAC RG11 (as `mipple score`).
+    /// Level 0 SSIM: luma for color, R for BC4/EAC R11, mean of R and G for BC5/EAC RG11 and for
+    /// normal maps stored as X and Y (as `mipple score`).
     #[wasm_bindgen(readonly)]
     pub ssim: f64,
     /// Mean normal angular error in degrees (normal maps only, otherwise NaN).
@@ -468,14 +457,17 @@ async fn run(surface: &Surface, s: &Settings, gpu: Option<&'static Gpu>) -> Resu
     let zstd = (s.zstd > 0).then_some(s.zstd);
     let ktx2 = ktx2::write(&tex, zstd, Some(&s.sc_params(&opts)), PrepMode::Off)?;
     let header = ktx2::read_header(&ktx2)?;
-    let (_, stored, _) = header.levels[0];
+    // The codebooks of ETC1S lie outside its levels; the other formats have nothing there.
+    let stored = header.levels[0].1 + header.global.1;
 
-    let dec = pipeline::decode_level(&tex, 0, false);
-    let (psnr, ssim, normal_deg) = bench::quality(s.format, surface, &dec, s.normal);
+    // Back from the layout ASTC, UASTC and ETC1S keep X and Y in.
+    let xy = tex.is_xy();
+    let dec = pipeline::decode_level(&tex, 0, xy);
+    let (psnr, ssim, normal_deg) = bench::quality(s.format, surface, &dec, s.normal, xy);
     let mse = 255.0 * 255.0 / 10f64.powf(psnr / 10.0);
     Ok(Encoded {
-        original_view: view(s.format, surface, s.normal),
-        decoded_view: view(s.format, &dec, s.normal),
+        original_view: view(s.format, surface, s.normal, xy),
+        decoded_view: view(s.format, &dec, s.normal, xy),
         width: tex.width,
         height: tex.height,
         levels: tex.levels.len(),
@@ -495,18 +487,23 @@ async fn run(surface: &Surface, s: &Settings, gpu: Option<&'static Gpu>) -> Resu
     })
 }
 
+/// A normal's X and Y with Z rebuilt, as a color.
+fn with_z(x: u8, y: u8) -> [u8; 4] {
+    [x, y, ((normal_from_rg(x, y)[2] + 1.0) * 127.5 + 0.5) as u8, 255]
+}
+
 /// What a format stores, as RGBA8 for display: BC1, ETC2 RGB and BC6H (both) opaque RGB, BC4 and EAC R11 their
 /// R channel as gray, BC5 and EAC RG11 R and G (with Z rebuilt into blue for normal maps, as
-/// `mipple decode --normal` does), BC3, ETC2 RGBA, BC7 and ASTC RGBA.
-fn view(format: Format, s: &Surface, normal: bool) -> Vec<u8> {
+/// `mipple decode --normal` does), BC3, ETC2 RGBA, BC7, ASTC, UASTC and ETC1S RGBA, or like BC5
+/// where they keep only X and Y (`xy`).
+fn view(format: Format, s: &Surface, normal: bool, xy: bool) -> Vec<u8> {
     let mut out = Vec::with_capacity(s.pixels.len() * 4);
     for &[r, g, b, a] in &s.pixels {
         out.extend_from_slice(&match format {
             Format::Bc1 | Format::Etc2Rgb => [r, g, b, 255],
             Format::Bc4 | Format::EacR11 | Format::EacR11Snorm => [r, r, r, 255],
-            Format::Bc5 | Format::EacRg11 | Format::EacRg11Snorm if normal => {
-                [r, g, ((normal_from_rg(r, g)[2] + 1.0) * 127.5 + 0.5) as u8, 255]
-            }
+            Format::Bc5 | Format::EacRg11 | Format::EacRg11Snorm if normal => with_z(r, g),
+            _ if xy => with_z(r, g),
             Format::Bc5 | Format::EacRg11 | Format::EacRg11Snorm => [r, g, 0, 255],
             Format::Bc3 | Format::Bc7 | Format::Etc2Rgba | Format::Etc2RgbA1 | Format::Uastc | Format::Etc1s => {
                 [r, g, b, a]
@@ -593,9 +590,10 @@ mod tests {
             "astc-10x10",
             "astc-12x10",
             "astc-12x12",
+            "uastc",
+            "etc1s",
         ] {
             let mut s = Settings::parse(f, "auto").unwrap();
-            // Ignored for ASTC, as `options` drops it.
             s.lambda = 1.0;
             s.mips = false;
             let e = now(run(&src, &s, None)).unwrap();
@@ -607,6 +605,20 @@ mod tests {
             let p = psnr_of(&src, &s);
             assert!(e.psnr == p || (e.psnr - p).abs() < 1e-9, "{f}: {} vs {p}", e.psnr);
             assert_eq!(ktx2::read(&e.ktx2).unwrap().levels[0].data.len(), e.raw_bytes);
+        }
+    }
+
+    /// A normal map is compared with its source however the format keeps it.
+    #[test]
+    fn normal_maps_come_back_as_x_and_y() {
+        let src = mipple::synth::normal_rocks(64);
+        for f in ["bc5", "astc-6x6", "uastc", "etc1s"] {
+            let mut s = Settings::parse(f, "auto").unwrap();
+            s.normal = true;
+            s.lambda = 0.0;
+            let e = now(run(&src, &s, None)).unwrap();
+            assert!(e.psnr > 28.0, "{f}: {} dB", e.psnr);
+            assert!(e.normal_deg < 6.0, "{f}: {} degrees", e.normal_deg);
         }
     }
 
@@ -646,7 +658,14 @@ mod tests {
         s.mips = false;
         assert_eq!(
             s.command("in.png"),
-            "mipple encode in.png -o out.ktx2 -f astc-6x6 -e 5 --no-mips"
+            "mipple encode in.png -o out.ktx2 -f astc-6x6 -e 5 -l 0.5 --no-mips"
+        );
+        // Its files have no Zstd.
+        let mut s = Settings::parse("etc1s", "auto").unwrap();
+        s.zstd = 3;
+        assert_eq!(
+            s.command("in.png"),
+            "mipple encode in.png -o out.ktx2 -f etc1s -e 5 -l 5"
         );
         assert!(Settings::parse("bc2", "auto").is_err());
         assert!(Settings::parse("bc7", "maybe").is_err());

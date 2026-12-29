@@ -108,14 +108,16 @@ impl History {
         self.v.swap(at / 2, at);
     }
 
-    /// Notes an index sent in full.
+    /// Notes an index sent in full, and returns its place.
     #[inline]
-    pub fn add(&mut self, s: u16) {
-        self.v[self.next] = s;
+    pub fn add(&mut self, s: u16) -> usize {
+        let at = self.next;
+        self.v[at] = s;
         self.next += 1;
         if self.next == HISTORY {
             self.next = HISTORY / 2;
         }
+        at
     }
 }
 
@@ -244,7 +246,9 @@ fn tokens(s: &Slice, codes: usize, selectors: usize, preds: &[u8]) -> Vec<Token>
             match at {
                 Some(0) => {}
                 Some(k) => history.touch(k),
-                None => history.add(x),
+                None => {
+                    history.add(x);
+                }
             }
             at
         })
@@ -541,22 +545,51 @@ fn endpoint_order(codes: &[Endpoint], slices: &[Slice]) -> Vec<u16> {
 
 /// Orders the selector codebook so that each entry shares bytes with the one before.
 fn selector_order(codes: &mut [Selectors]) {
-    // Entries looked through for the next one.
-    const REACH: usize = 2048;
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2,fma")]
+    fn avx2(codes: &mut [Selectors]) {
+        chain(codes);
+    }
     codes.sort_unstable();
+    match crate::simd::level() {
+        #[cfg(target_arch = "x86_64")]
+        // SAFETY: `level()` returns Avx2 only when the CPU reports AVX2 and FMA.
+        crate::simd::Level::Avx2 => unsafe { avx2(codes) },
+        _ => chain(codes),
+    }
+}
+
+/// Brings the entry most like each one next to it, in sorted `codes`.
+#[inline(always)]
+fn chain(codes: &mut [Selectors]) {
+    // Entries looked through for the next one, and how many at a time.
+    const REACH: usize = 2048;
+    const GROUP: usize = 32;
+    // One bit apart: no two entries are nearer.
+    const LEAST: u32 = 9;
     for i in 1..codes.len() {
         let prev = codes[i - 1].0;
         let end = codes.len().min(i + REACH);
         let cost = |s: Selectors| {
-            let d = (s.0 ^ prev).to_le_bytes();
-            d.iter()
-                .map(|&b| if b == 0 { 0 } else { 8 + b.count_ones() })
-                .sum::<u32>()
+            // The bits in each byte, and 8 more for each byte with any.
+            let d = s.0 ^ prev;
+            let some = (((d & 0x7F7F_7F7F) + 0x7F7F_7F7F) | d) & 0x8080_8080;
+            d.count_ones() + 8 * some.count_ones()
         };
-        if let Some(k) = (i..end).min_by_key(|&k| cost(codes[k])) {
-            // Keeps the rest sorted.
-            codes[i..=k].rotate_right(1);
+        let mut best = (u32::MAX, i);
+        for (g, group) in codes[i..end].chunks(GROUP).enumerate() {
+            let least = group.iter().fold(u32::MAX, |m, &s| m.min(cost(s)));
+            if least < best.0
+                && let Some(k) = group.iter().position(|&s| cost(s) == least)
+            {
+                best = (least, i + g * GROUP + k);
+                if least <= LEAST {
+                    break;
+                }
+            }
         }
+        // Keeps the rest sorted.
+        codes[i..=best.1].rotate_right(1);
     }
 }
 

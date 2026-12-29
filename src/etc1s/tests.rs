@@ -132,7 +132,7 @@ fn alpha_and_flat_colors() {
     let mut flat = Surface::new(256, 256);
     flat.pixels.fill([90, 120, 33, 255]);
     let raw = encode_levels(&[&flat], false, 5, &p).swap_remove(0);
-    let (_, alpha) = planes(&[(64, 64, &raw)]).unwrap();
+    let (_, alpha) = planes(&[(64, 64, &raw)], false).unwrap();
     assert!(alpha.is_none());
     assert!(decoded(&raw, &flat).pixels.iter().all(|p| p[3] == 255));
     assert!(mse(&flat, &decoded(&raw, &flat), 0..3) < 12.0);

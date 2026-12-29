@@ -98,7 +98,7 @@ fn dfd_matches_ktx2_crate_generator() {
             let vk = ::ktx2::Format::new(format.vk_format(srgb)).unwrap();
             let (basic, type_size) = ::ktx2::dfd::Basic::from_format(vk).unwrap();
             assert_eq!(type_size, 1);
-            let ours = ktx2::build_dfd(format, srgb, false, false);
+            let ours = ktx2::build_dfd(format, srgb, ktx2::BasisChannels::Rgb, false);
             // ours = dfdTotalSize (4) + block header (8) + basic block body.
             assert_eq!(&ours[12..], &basic.to_vec()[..], "{format} srgb={srgb}");
         }

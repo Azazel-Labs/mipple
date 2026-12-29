@@ -569,11 +569,11 @@ fn sse_la(a: &[Rgba], b: &[Rgba]) -> u64 {
 }
 
 /// A block's distortion weight: [`smooth_factor`], and for a normal map's luminance+alpha block
-/// [`crate::rdo::normal_factor_of`] of its X (red) and Y (alpha).
+/// [`crate::rdo::normal_factor`] of its X (red) and Y (alpha).
 fn block_factor(bs: &BlockSums, n: usize, px: &[Rgba], la: bool, p: &RdoParams) -> f64 {
     let f = smooth_factor(bs, n, p);
     if la && p.normal_weight > 0.0 {
-        f * crate::rdo::normal_factor_of(px, 0, 3, p.normal_weight) as f64
+        f * crate::rdo::normal_factor(px, 0, 3, p.normal_weight) as f64
     } else {
         f
     }
